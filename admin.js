@@ -266,6 +266,7 @@ function tokenStatus(accessToken, hasRefreshToken) {
  * @param {object} hooks  Zugriff auf In-Memory-Zustand aus server.js
  * @param {() => Array} hooks.getPollingJobs
  * @param {(jobId: string) => boolean} hooks.stopPollingJob
+ * @param {(memberId: string) => Promise<object>} hooks.getMemberBookings
  * @param {() => number} hooks.getWsClientCount
  */
 function buildSnapshot(hooks) {
@@ -495,6 +496,17 @@ export function startAdminServer(hooks) {
       res.json({ success: true });
     } catch (error) {
       res.status(400).json({ error: error.message });
+    }
+  });
+
+  // Buchungen eines beliebigen Mitglieds (Debugging) – nur lesend, mit dessen HSP-Token
+  app.get('/admin/api/members/:memberId/bookings', async (req, res) => {
+    try {
+      const result = await hooks.getMemberBookings(req.params.memberId);
+      audit(req, `Buchungen von ${result.member.name || result.member.email || result.member.memberId} angesehen`);
+      res.json(result);
+    } catch (error) {
+      res.status(error.status && error.status < 500 ? error.status : 500).json({ error: error.message });
     }
   });
 

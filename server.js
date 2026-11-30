@@ -1562,6 +1562,42 @@ function adminStopPollingJob(jobId) {
 }
 
 /**
+ * Bookings of any member (only for the admin area, read-only - no padel import, no cache write
+ * besides the shared 60s booking cache). Uses that member's stored HSP token.
+ */
+async function adminGetMemberBookings(memberIdParam) {
+  const user = getUser(memberIdParam) || getUser(Number(memberIdParam));
+  if (!user) {
+    const error = new Error('HSP-Mitglied nicht gefunden.');
+    error.status = 404;
+    throw error;
+  }
+  const memberId = user.memberId;
+  const token = await getValidUserToken(memberId);
+  if (!token) {
+    const error = new Error('Kein gültiges HSP-Token für dieses Mitglied (abgelaufen, nicht erneuerbar).');
+    error.status = 409;
+    throw error;
+  }
+
+  const bookings = await getMemberBookings(token, memberId, { fresh: true });
+  const userBookings = {};
+  const own = [];
+  for (const booking of bookings) {
+    const participation = participationOf(booking, memberId);
+    if (!participation) continue;
+    userBookings[booking.id] = { participationStatus: participation.status, participationId: participation.id };
+    own.push(booking);
+  }
+  const formatted = await formatCourses(own, userBookings);
+  formatted.forEach((booking, i) => {
+    const players = getBookingPlayers(own[i]);
+    if (players) booking.players = players.map(p => ({ ...p, isMe: p.memberId === memberId }));
+  });
+  return { member: { memberId, name: user.name, email: user.email }, bookings: formatted };
+}
+
+/**
  * Restore polling jobs from disk after server restart
  */
 function restorePollingJobs() {
@@ -1618,6 +1654,7 @@ server.listen(PORT, async () => {
       lastAttempt: job.lastAttempt
     })),
     stopPollingJob: adminStopPollingJob,
+    getMemberBookings: adminGetMemberBookings,
     getWsClientCount: () => wss.clients.size
   });
   console.log('');

@@ -163,6 +163,7 @@
       <button data-tab="users">Nutzer</button>
       <button data-tab="jobs">Jobs</button>
       <button data-tab="padel">Padel</button>
+      <button data-tab="bookings">Buchungen</button>
       <button data-tab="logs">Logs</button>
     </nav>
     <main>
@@ -189,6 +190,16 @@
 
       <section id="tab-padel" hidden>
         <div class="card table-wrap"><table class="stack" id="padelTable"></table></div>
+      </section>
+
+      <section id="tab-bookings" hidden>
+        <div class="toolbar">
+          <select id="bookingMember"><option value="">Mitglied wählen…</option></select>
+          <button class="btn" id="bookingLoad">Laden</button>
+          <label><input type="checkbox" id="bookingPast"> Vergangene anzeigen</label>
+        </div>
+        <div class="note" id="bookingInfo">Zeigt die HSP-Buchungen des Mitglieds (wie „Meine Buchungen“), abgerufen mit dessen gespeichertem Token. Nur lesend.</div>
+        <div class="card table-wrap"><table class="stack" id="bookingsTable"></table></div>
       </section>
 
       <section id="tab-logs" hidden>
@@ -350,17 +361,19 @@
         <td data-l="Letzter Login" title="${esc(fmtDate(u.lastLoginAt))}">${ago(u.lastLoginAt)}</td>
         <td data-l="Registriert">${fmtDate(u.createdAt)}</td>
         <td class="actions">
+          ${u.member ? `<button class="btn" data-show-bookings="${esc(u.member.memberId)}">Buchungen</button>` : ''}
           <button class="btn" data-act="role" data-id="${esc(u.id)}" data-role="${u.role === 'admin' ? 'user' : 'admin'}">${u.role === 'admin' ? 'Admin entziehen' : 'Zum Admin'}</button>
           <button class="btn" data-act="logout" data-id="${esc(u.id)}" data-email="${esc(u.email)}">Abmelden</button>
           <button class="btn danger" data-act="delete" data-id="${esc(u.id)}" data-email="${esc(u.email)}" ${u.id === me.id ? 'disabled' : ''}>Löschen</button>
         </td></tr>`),
       q ? 'Keine Treffer' : 'Noch keine Accounts');
-    table($('orphansTable'), ['Mitglied', 'E-Mail', 'HSP-Token', 'Aktualisiert'],
+    table($('orphansTable'), ['Mitglied', 'E-Mail', 'HSP-Token', 'Aktualisiert', ''],
       snap.orphanMembers.map(m => `<tr>
         <td class="primary" data-l="Mitglied">${esc(m.name || '–')} <span class="sub">#${esc(m.memberId)}</span></td>
         <td data-l="E-Mail">${esc(m.email || '–')}</td>
         <td data-l="HSP-Token">${tokenBadge(m.token)}</td>
-        <td data-l="Aktualisiert">${fmtDate(m.updatedAt)}</td></tr>`),
+        <td data-l="Aktualisiert">${fmtDate(m.updatedAt)}</td>
+        <td class="actions"><button class="btn" data-show-bookings="${esc(m.memberId)}">Buchungen</button></td></tr>`),
       'Keine');
   }
 
@@ -398,7 +411,67 @@
       'Keine Padel-Sessions');
   }
 
-  function renderAll() { renderOverview(); renderUsers(); renderJobs(); renderPadel(); }
+  // ---------- Buchungen anderer Mitglieder ----------
+  let bookingData = null;
+  function renderBookingMembers() {
+    const sel = $('bookingMember');
+    const current = sel.value;
+    const members = [
+      ...snap.users.filter(u => u.member).map(u => ({ ...u.member, token: u.token, account: u.email })),
+      ...snap.orphanMembers.map(m => ({ ...m, account: null }))
+    ].sort((a, b) => String(a.name || a.email).localeCompare(String(b.name || b.email), 'de'));
+    sel.innerHTML = '<option value="">Mitglied wählen…</option>' + members.map(m =>
+      `<option value="${esc(m.memberId)}">${esc(m.name || m.email || m.memberId)} · #${esc(m.memberId)}${m.token && m.token.state !== 'valid' && m.token.state !== 'refreshable' ? ' (Token abgelaufen)' : ''}</option>`).join('');
+    sel.value = current;
+  }
+  const participationBadge = (p) => !p ? '–'
+    : p.participationStatus === 1 ? '<span class="badge ok">gebucht</span>'
+      : p.participationStatus === 3 ? '<span class="badge warn">Warteliste</span>'
+        : `<span class="badge">Status ${esc(p.participationStatus)}</span>`;
+  function renderBookings() {
+    if (!bookingData) { $('bookingsTable').innerHTML = ''; return; }
+    const now = Date.now();
+    const list = bookingData.bookings.filter(b => $('bookingPast').checked || new Date(b.endDate || b.startDate) >= now);
+    table($('bookingsTable'), ['Termin', 'Kurs', 'Ort', 'Status', 'Spieler', 'Trainer', 'Plätze'],
+      list.map(b => `<tr>
+        <td class="primary" data-l="Termin">${fmtDate(b.startDate)} <span class="sub">#${esc(b.id)}</span></td>
+        <td data-l="Kurs">${esc(b.description)}${b.level && b.level !== b.description ? `<div class="sub">${esc(b.level)}</div>` : ''}</td>
+        <td data-l="Ort">${esc(b.location)}</td>
+        <td data-l="Status">${participationBadge(b.userParticipation)}</td>
+        <td data-l="Spieler">${b.players ? b.players.map(p => esc(p.name || '#' + p.memberId) + (p.isBooker ? ' ★' : '')).join(', ') : '–'}</td>
+        <td data-l="Trainer">${esc((b.supervisors || []).join(', ') || '–')}</td>
+        <td data-l="Plätze">${b.maxParticipants != null ? `${esc(b.available)} / ${esc(b.maxParticipants)} frei` : '–'}</td></tr>`),
+      $('bookingPast').checked ? 'Keine Buchungen (letzte 30 Tage + Zukunft)' : 'Keine kommenden Buchungen');
+  }
+  async function loadBookings() {
+    const id = $('bookingMember').value;
+    if (!id) { toast('Bitte ein Mitglied wählen'); return; }
+    $('bookingLoad').disabled = true;
+    $('bookingInfo').textContent = 'Lade Buchungen…';
+    try {
+      bookingData = await api(`/members/${encodeURIComponent(id)}/bookings`);
+      const m = bookingData.member;
+      $('bookingInfo').textContent = `${m.name || m.email || m.memberId} (#${m.memberId}): ${bookingData.bookings.length} Buchung(en), Stand ${new Date().toLocaleTimeString('de-DE')}`;
+    } catch (err) {
+      bookingData = null;
+      $('bookingInfo').textContent = 'Fehler: ' + err.message;
+    } finally {
+      $('bookingLoad').disabled = false;
+      renderBookings();
+    }
+  }
+  $('bookingLoad').addEventListener('click', loadBookings);
+  $('bookingMember').addEventListener('change', () => { if ($('bookingMember').value) loadBookings(); });
+  $('bookingPast').addEventListener('change', renderBookings);
+  document.addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-show-bookings]');
+    if (!b) return;
+    selectTab('bookings');
+    $('bookingMember').value = b.dataset.showBookings;
+    loadBookings();
+  });
+
+  function renderAll() { renderOverview(); renderUsers(); renderJobs(); renderPadel(); renderBookingMembers(); }
 
   async function refresh() {
     try { snap = await api('/snapshot'); renderAll(); }
