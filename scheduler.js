@@ -34,6 +34,7 @@ const PREFLIGHT_MS = 10 * 60 * 1000;
 // Der Token muss ab Job-Start mindestens so lange gültig sein, sonst wird er vorher erneuert
 const TOKEN_MIN_VALIDITY_MS = WINDOW_MS + 10 * 60 * 1000;
 const PARTICIPATION_BOOKED = 1;
+const PARTICIPATION_CANCELLED = 2;
 const PARTICIPATION_WAITLIST = 3;
 const PRODUCT_CACHE_TTL_MS = 60 * 60 * 1000;
 
@@ -266,10 +267,14 @@ export async function fetchParticipationStatus(bookingId, memberId, token) {
     });
     if (!res.ok) return null;
     const data = await res.json();
-    const participation = data.data?.[0]?.participations?.find(p =>
-      (p.memberId === memberId || p.invitedMemberId === memberId) &&
-      (p.status === PARTICIPATION_BOOKED || p.status === PARTICIPATION_WAITLIST));
-    return participation ? participation.status : null;
+    // Eigene Zeile (memberId) oder Einladung durch jemand anderen (invitedMemberId, z.B. Padel).
+    // Eingeladene Teilnahmen haben teils einen anderen Status als 1/3 - alles außer storniert zählt.
+    const own = (data.data?.[0]?.participations || []).filter(p =>
+      p.status !== PARTICIPATION_CANCELLED &&
+      (Number(p.invitedMemberId) === Number(memberId) ||
+        (!p.invitedMemberId && Number(p.memberId) === Number(memberId))));
+    if (own.length === 0) return null;
+    return own.every(p => p.status === PARTICIPATION_WAITLIST) ? PARTICIPATION_WAITLIST : PARTICIPATION_BOOKED;
   } catch {
     return null;
   }

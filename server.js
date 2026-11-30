@@ -1511,7 +1511,10 @@ async function attemptRegistration(jobId, job, memberId, reason, spotSignal) {
     } else {
       // Abgelehnt - evtl. weil HSP die Person schon angemeldet hat (z.B. von der Warteliste nachgerückt)
       const participationStatus = await fetchParticipationStatus(job.bookingId, memberId, token);
-      if (participationStatus === 1) {
+      // HSP sagt selbst "already participating" -> nur auf der Warteliste lohnt weiteres Überwachen
+      const alreadyIn = /already participating/i.test(String(responseData.message || ''));
+      if (participationStatus === 1 || (alreadyIn && participationStatus !== 3)) {
+        console.log(`✅ Polling-Job ${jobId}: bereits angemeldet - Überwachung beendet`);
         sendJobMessage(jobId, job, {
           type: 'success',
           jobId,
