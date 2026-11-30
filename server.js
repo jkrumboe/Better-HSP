@@ -1141,19 +1141,45 @@ wss.on('connection', (ws, req) => {
 
 // ============ PLATZ-ÜBERWACHUNG (gemeinsamer Watcher) ============
 //
-// Die HSP-API bietet keinen Push-Kanal. Statt pro Job im Sekundentakt eine Anmeldung zu
-// versuchen (authentifizierter POST), fragt EIN Watcher die freien Plätze aller beobachteten
-// Kurse mit einem einzigen öffentlichen GET ab. Angemeldet wird nur, wenn wirklich ein Platz frei ist.
+// Die HSP-API bietet keinen Push-Kanal. Die Überwachung ist nur eine Absicherung (die Nutzer bekommen
+// zusätzlich Benachrichtigungen der HSP-App) und soll den HSP-Server so wenig wie möglich belasten:
+// - EIN Watcher fragt die Plätze aller überwachten Kurse mit einem gemeinsamen öffentlichen GET ab,
+//   höchstens einmal pro Minute
+// - angemeldet wird bei einem Platz-Signal oder selten als Fallback
+// - Rate-Limit oder Serverfehler pausieren alle Jobs, wiederholte Rate-Limits verlängern die Pause
 
+// Lokaler Takt (keine Anfrage, nur Prüfung, ob etwas fällig ist)
 const WATCH_TICK_MS = 1000;
-// Untergrenze für das Prüfintervall eines Jobs
-const MIN_CHECK_INTERVAL_MS = 1000;
-// Pause nach einem fehlgeschlagenen Anmeldeversuch trotz freiem Platz
-const POST_COOLDOWN_MS = 5 * 1000;
-// Pause für alle Jobs, wenn die Abfrage selbst ins Rate-Limit läuft
-const WATCH_RATE_LIMIT_PAUSE_MS = 15 * 1000;
-// Prüfintervall für Jobs, die der Planen-Modus nach einer Wartelisten-Platzierung übergibt
-const HANDOVER_CHECK_INTERVAL_MS = 2000;
+// Platz-Abfrage (GET) für alle überwachten Kurse
+const WATCH_CHECK_INTERVAL_MS = 60 * 1000;
+// availableParticipantCount ist nicht verlässlich (bleibt teils bei 0, obwohl ein Platz frei ist),
+// daher zusätzlich selten direkt ein Anmeldeversuch (POST). Der setzt die Person auch wieder auf die
+// Warteliste, falls sie sie manuell verlassen hat.
+const FALLBACK_POST_INTERVAL_MS = 10 * 60 * 1000;
+// Bald fällige Jobs (innerhalb dieses Anteils des Intervalls) werden in dieselbe Abfrage gepackt,
+// damit sich alle Jobs auf einen gemeinsamen Takt einpendeln
+const PIGGYBACK_FRACTION = 0.5;
+// Pause nach einem abgelehnten Anmeldeversuch trotz Platz-Signal
+const POST_COOLDOWN_MS = 30 * 1000;
+// Pause bei Rate-Limit; verdoppelt sich bei wiederholtem Rate-Limit bis zum Maximum
+const WATCH_RATE_LIMIT_PAUSE_MS = 60 * 1000;
+const WATCH_RATE_LIMIT_MAX_PAUSE_MS = 15 * 60 * 1000;
+// Historischer Wert für intervalSeconds (der Takt kommt aus WATCH_CHECK_INTERVAL_MS)
+const HANDOVER_CHECK_INTERVAL_MS = WATCH_CHECK_INTERVAL_MS;
+
+let rateLimitStreak = 0;
+
+function rateLimitPauseMs() {
+  return Math.min(WATCH_RATE_LIMIT_PAUSE_MS * 2 ** Math.max(rateLimitStreak - 1, 0),
+    WATCH_RATE_LIMIT_MAX_PAUSE_MS);
+}
+
+function pauseAllJobs(untilMs) {
+  for (const job of activePollingJobs.values()) {
+    job.nextCheckAt = Math.max(job.nextCheckAt, untilMs);
+    job.rateLimitedUntil = Math.max(job.rateLimitedUntil || 0, untilMs);
+  }
+}
 
 let watcherTimer = null;
 let watcherBusy = false;
@@ -1188,7 +1214,10 @@ function startPollingJob(jobId, bookingId, intervalSeconds, maxAttempts, memberI
     memberId,
     log: [],
     nextCheckAt: 0,
-    postCooldownUntil: 0
+    postCooldownUntil: 0,
+    rateLimitedUntil: 0,
+    nextFallbackPostAt: 0,
+    lastParticipantCount: null
   };
 
   activePollingJobs.set(jobId, job);
@@ -1263,13 +1292,19 @@ async function watchTick() {
 
   try {
     const now = Date.now();
-    const due = [...activePollingJobs.entries()].filter(([, job]) => now >= job.nextCheckAt);
+    const entries = [...activePollingJobs.entries()];
+    if (!entries.some(([, job]) => now >= job.nextCheckAt)) return;
+
+    // Bald fällige Jobs gleich mitprüfen - spart eine eigene Abfrage kurz danach
+    const due = entries.filter(([, job]) =>
+      now >= job.nextCheckAt - WATCH_CHECK_INTERVAL_MS * PIGGYBACK_FRACTION &&
+      now >= (job.rateLimitedUntil || 0));
     if (due.length === 0) return;
 
     for (const [, job] of due) {
       job.attempts++;
       job.lastAttempt = new Date().toISOString();
-      job.nextCheckAt = now + Math.max(parseInt(job.intervalSeconds) || 0, MIN_CHECK_INTERVAL_MS);
+      job.nextCheckAt = now + WATCH_CHECK_INTERVAL_MS;
     }
     if (due.some(([, job]) => job.attempts % 10 === 0)) savePollingJobs();
 
@@ -1285,13 +1320,17 @@ async function watchTick() {
           { headers: { 'Accept': 'application/json' } }
         );
         if (response.status === 429) {
-          fetchError = { rateLimited: true, message: 'Rate-Limit bei der Platz-Abfrage, pausiere...' };
-          for (const job of activePollingJobs.values()) {
-            job.nextCheckAt = Math.max(job.nextCheckAt, Date.now() + WATCH_RATE_LIMIT_PAUSE_MS);
-          }
+          rateLimitStreak++;
+          const pause = rateLimitPauseMs();
+          fetchError = { rateLimited: true, message: `Rate-Limit bei der Platz-Abfrage, pausiere ${Math.round(pause / 1000)} s...` };
+          console.warn(`⏸️ Platz-Überwachung: Rate-Limit, alle Jobs pausieren ${Math.round(pause / 1000)} s`);
+          pauseAllJobs(Date.now() + pause);
         } else if (!response.ok) {
           fetchError = { message: `Platz-Abfrage fehlgeschlagen (API ${response.status})` };
+          // HSP-Server hat Probleme -> nicht zusätzlich belasten
+          if (response.status >= 500) pauseAllJobs(Date.now() + WATCH_RATE_LIMIT_PAUSE_MS);
         } else {
+          rateLimitStreak = 0;
           const data = await response.json();
           bookingsById = new Map((data.data || []).map(b => [b.id, b]));
         }
@@ -1300,10 +1339,11 @@ async function watchTick() {
       }
     }
 
-    await Promise.all(due.map(([jobId, job]) =>
-      checkPollingJob(jobId, job, bookingsById.get(parseInt(job.bookingId)), fetchError)
-        .catch(error => console.error(`Polling-Job ${jobId} Fehler:`, error))
-    ));
+    // Nacheinander statt parallel, damit mehrere Anmeldeversuche nicht gleichzeitig eintreffen
+    for (const [jobId, job] of due) {
+      await checkPollingJob(jobId, job, bookingsById.get(parseInt(job.bookingId)), fetchError)
+        .catch(error => console.error(`Polling-Job ${jobId} Fehler:`, error));
+    }
   } finally {
     watcherBusy = false;
     stopWatcherIfIdle();
@@ -1331,26 +1371,45 @@ async function checkPollingJob(jobId, job, booking, fetchError) {
   } else if (new Date(booking.startDate) <= new Date()) {
     finishPollingJob(jobId, job, false, 'Kurs hat bereits begonnen');
     return;
-  } else if (!(booking.availableParticipantCount > 0)) {
-    sendJobMessage(jobId, job, {
-      type: 'attempt',
-      jobId,
-      attempt: job.attempts,
-      success: false,
-      watching: true,
-      message: `Kein Platz frei (${booking.currentParticipantCount ?? '?'} belegt)`
-    });
-  } else if (Date.now() < job.postCooldownUntil) {
-    sendJobMessage(jobId, job, {
-      type: 'attempt',
-      jobId,
-      attempt: job.attempts,
-      success: false,
-      watching: true,
-      message: `${booking.availableParticipantCount} Platz/Plätze frei - nächster Anmeldeversuch in Kürze`
-    });
   } else {
-    await attemptRegistration(jobId, job, job.memberId, booking.availableParticipantCount);
+    const now = Date.now();
+    const current = booking.currentParticipantCount;
+    const spotFree = booking.availableParticipantCount > 0;
+    // Teilnehmerzahl gesunken -> jemand hat abgesagt, auch wenn availableParticipantCount 0 bleibt
+    const countDropped = Number.isFinite(current) && Number.isFinite(job.lastParticipantCount) &&
+      current < job.lastParticipantCount;
+    if (Number.isFinite(current)) job.lastParticipantCount = current;
+    // Erster Fallback-Versuch erst nach einem vollen Intervall (direkt vorher wurde meist schon gebucht)
+    if (!job.nextFallbackPostAt) job.nextFallbackPostAt = now + FALLBACK_POST_INTERVAL_MS;
+    const fallbackDue = now >= job.nextFallbackPostAt;
+
+    if (now < job.rateLimitedUntil || !(spotFree || countDropped || fallbackDue)) {
+      sendJobMessage(jobId, job, {
+        type: 'attempt',
+        jobId,
+        attempt: job.attempts,
+        success: false,
+        watching: true,
+        rateLimited: now < job.rateLimitedUntil,
+        message: now < job.rateLimitedUntil
+          ? 'Rate-Limit erreicht - warte...'
+          : `Kein Platz frei (${current ?? '?'} belegt)`
+      });
+    } else if (now < job.postCooldownUntil && !countDropped) {
+      sendJobMessage(jobId, job, {
+        type: 'attempt',
+        jobId,
+        attempt: job.attempts,
+        success: false,
+        watching: true,
+        message: `${booking.availableParticipantCount} Platz/Plätze frei - nächster Anmeldeversuch in Kürze`
+      });
+    } else {
+      const reason = spotFree
+        ? `${booking.availableParticipantCount} Platz/Plätze frei`
+        : countDropped ? 'Teilnehmerzahl gesunken' : 'Regelmäßiger Anmeldeversuch';
+      await attemptRegistration(jobId, job, job.memberId, reason, spotFree || countDropped);
+    }
   }
 
   // Max Attempts Check
@@ -1360,11 +1419,14 @@ async function checkPollingJob(jobId, job, booking, fetchError) {
 }
 
 /**
- * Anmeldeversuch - wird nur aufgerufen, wenn die Platz-Abfrage einen freien Platz gemeldet hat
+ * Anmeldeversuch - bei gemeldetem freien Platz, gesunkener Teilnehmerzahl oder als regelmäßiger Fallback
+ * @param {string} reason Anlass für die Log-Meldung
+ * @param {boolean} spotSignal true, wenn die Abfrage auf einen frei gewordenen Platz hindeutet
  */
-async function attemptRegistration(jobId, job, memberId, freeSpots) {
+async function attemptRegistration(jobId, job, memberId, reason, spotSignal) {
   // Bis zum Erfolg gilt die Pause, damit ein dauerhaft abgelehnter Versuch nicht jede Sekunde feuert
   job.postCooldownUntil = Date.now() + POST_COOLDOWN_MS;
+  job.nextFallbackPostAt = Date.now() + FALLBACK_POST_INTERVAL_MS;
 
   const token = await getValidUserToken(memberId);
   if (!token) {
@@ -1408,34 +1470,48 @@ async function attemptRegistration(jobId, job, memberId, freeSpots) {
       // status: 1 = Angemeldet, status: 3 = Warteliste
       const isWaitlist = responseData.status === 3;
 
+      if (isWaitlist) {
+        // Neu auf die Warteliste gesetzt (z.B. nach manuellem Verlassen) - weiter überwachen
+        console.log(`⚠️ Polling-Job ${jobId}: ${reason} -> auf Warteliste gesetzt`);
+        sendJobMessage(jobId, job, {
+          type: 'success',
+          jobId,
+          attempt: job.attempts,
+          isWaitlist: true,
+          message: `${reason}: auf Warteliste gesetzt - Überwachung läuft weiter`,
+          participationStatus: responseData.status,
+          data: responseData
+        });
+        return;
+      }
+
+      console.log(`✅ Polling-Job ${jobId}: ${reason} -> angemeldet`);
       sendJobMessage(jobId, job, {
         type: 'success',
         jobId,
         attempt: job.attempts,
-        isWaitlist: isWaitlist,
-        message: isWaitlist ? 'Auf Warteliste gesetzt' : 'Erfolgreich angemeldet!',
+        isWaitlist: false,
+        message: 'Erfolgreich angemeldet!',
         participationStatus: responseData.status,
-        data: responseData,
-        fullResponse: responseData
+        data: responseData
       });
-
-      // Job nur bei echter Anmeldung beenden, bei Warteliste weiter überwachen
-      if (!isWaitlist) {
-        finishPollingJob(jobId, job, true, 'Erfolgreich angemeldet!');
-      }
+      finishPollingJob(jobId, job, true, 'Erfolgreich angemeldet!');
     } else if (response.status === 429) {
-      job.postCooldownUntil = Date.now() + WATCH_RATE_LIMIT_PAUSE_MS;
+      rateLimitStreak++;
+      job.postCooldownUntil = Date.now() + rateLimitPauseMs();
+      pauseAllJobs(Date.now() + rateLimitPauseMs());
       sendJobMessage(jobId, job, {
         type: 'attempt',
         jobId,
         attempt: job.attempts,
         success: false,
         rateLimited: true,
-        message: 'Platz frei, aber Rate-Limit erreicht - warte...'
+        message: 'Anmeldeversuch: Rate-Limit erreicht - warte...'
       });
     } else {
       // Abgelehnt - evtl. weil HSP die Person schon angemeldet hat (z.B. von der Warteliste nachgerückt)
-      if (await fetchParticipationStatus(job.bookingId, memberId, token) === 1) {
+      const participationStatus = await fetchParticipationStatus(job.bookingId, memberId, token);
+      if (participationStatus === 1) {
         sendJobMessage(jobId, job, {
           type: 'success',
           jobId,
@@ -1447,13 +1523,21 @@ async function attemptRegistration(jobId, job, memberId, freeSpots) {
         finishPollingJob(jobId, job, true, 'Erfolgreich angemeldet!');
         return;
       }
+      const rejection = responseData.message || response.status;
+      console.log(`❌ Polling-Job ${jobId}: ${reason} -> abgelehnt (${response.status}): ${JSON.stringify(rejection)}`);
+      // Regelmäßige Versuche ohne Platz-Signal, die nur "schon auf der Warteliste" ergeben,
+      // nicht als Fehler ins UI-Log schreiben (kämen sonst alle paar Sekunden)
+      const quiet = !spotSignal && participationStatus === 3;
       sendJobMessage(jobId, job, {
         type: 'attempt',
         jobId,
         attempt: job.attempts,
         success: false,
+        watching: quiet,
         status: response.status,
-        message: `${freeSpots} Platz/Plätze frei, Anmeldung abgelehnt: ${responseData.message || response.status}`
+        message: quiet
+          ? 'Auf Warteliste - noch kein Platz frei'
+          : `${reason}, Anmeldung abgelehnt: ${rejection}`
       });
     }
   } catch (error) {

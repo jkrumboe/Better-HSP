@@ -86,9 +86,17 @@ Ein Plan kann bis 10 s nach Öffnung angelegt werden, danach direkt über die Ku
 
 ### 👀 Platz-Überwachung
 
+Die Überwachung ist eine **Absicherung**: Nutzer bekommen frei werdende Plätze auch über die
+Benachrichtigungen der HSP-App mit. Sie soll den HSP-Server deshalb so wenig wie möglich belasten.
+
 Ein einziger Watcher prüft die freien Plätze **aller** überwachten Kurse mit einer gemeinsamen,
-öffentlichen Abfrage (alle 1–2 s). Ein Anmeldeversuch (POST) wird nur gesendet, wenn wirklich ein
-Platz frei ist; nach einem abgelehnten Versuch gilt eine Pause von 5 s, bei Rate-Limit 15 s.
+öffentlichen Abfrage, **höchstens einmal pro Minute**, egal wie viele Nutzer überwachen.
+Sofort angemeldet wird, wenn die Abfrage einen freien Platz meldet oder die Teilnehmerzahl gesunken
+ist. Weil `availableParticipantCount` nicht verlässlich ist (bleibt teils bei 0, obwohl ein Platz frei
+ist), gibt es zusätzlich **alle 10 min** einen Anmeldeversuch pro Überwachung. Er setzt die Person auch
+wieder auf die Warteliste, falls sie sie manuell verlassen hat. Anmeldeversuche laufen nacheinander,
+nie parallel. Bei Rate-Limit pausieren alle Überwachungen 60 s, bei wiederholtem Rate-Limit doppelt so
+lange (max. 15 min), bei einem Serverfehler (5xx) 60 s.
 Ist die Person inzwischen angemeldet (z.B. von der Warteliste nachgerückt), endet die Überwachung
 automatisch. Sie endet spätestens mit Kursbeginn.
 
