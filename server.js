@@ -16,6 +16,7 @@ import {
   initializeScheduler,
   setWaitlistHandler,
   fetchParticipationStatus,
+  isBookingLimitRejection,
   startTokenKeepAlive,
   scheduleBooking,
   cancelScheduledJob,
@@ -216,7 +217,8 @@ function savePollingJobs() {
         lastAttempt: job.lastAttempt,
         memberId: job.memberId,
         title: job.title || null,
-        courseStart: job.courseStart || null
+        courseStart: job.courseStart || null,
+        limitBlockedUntil: job.limitBlockedUntil > Date.now() ? job.limitBlockedUntil : undefined
       });
     });
     fs.writeFileSync(POLLING_JOBS_FILE, JSON.stringify(jobs, null, 2));
@@ -1113,8 +1115,6 @@ app.get('/api/padel/calendar/:calendarToken/:sessionId.ics', (req, res) => {
 // ============ WEBSOCKET ============
 
 wss.on('connection', (ws, req) => {
-  console.log('🔌 WebSocket Client verbunden');
-
   // WebSocket über das Session-Cookie authentifizieren
   try {
     const cookies = parseCookies(req.headers.cookie);
@@ -1134,7 +1134,6 @@ wss.on('connection', (ws, req) => {
 
   // Der Kanal ist nur noch Server -> Client (Jobs werden per HTTP gestartet/gestoppt)
   ws.on('close', () => {
-    console.log('🔌 WebSocket Client getrennt');
     pollingWsConnections.delete(ws);
   });
 });
@@ -1161,6 +1160,8 @@ const FALLBACK_POST_INTERVAL_MS = 10 * 60 * 1000;
 const PIGGYBACK_FRACTION = 0.5;
 // Pause nach einem abgelehnten Anmeldeversuch trotz Platz-Signal
 const POST_COOLDOWN_MS = 30 * 1000;
+// Pause nach "Buchungslimit erreicht": ändert sich erst, wenn der Nutzer eine andere Buchung storniert
+const LIMIT_BACKOFF_MS = 30 * 60 * 1000;
 // Pause bei Rate-Limit; verdoppelt sich bei wiederholtem Rate-Limit bis zum Maximum
 const WATCH_RATE_LIMIT_PAUSE_MS = 60 * 1000;
 const WATCH_RATE_LIMIT_MAX_PAUSE_MS = 15 * 60 * 1000;
@@ -1217,6 +1218,8 @@ function startPollingJob(jobId, bookingId, intervalSeconds, maxAttempts, memberI
     postCooldownUntil: 0,
     rateLimitedUntil: 0,
     nextFallbackPostAt: 0,
+    // Direkt nach einem Limit-Fehler im Öffnungsfenster nicht sofort erneut versuchen
+    limitBlockedUntil: meta.limitBlockedUntil || (meta.limitReached ? Date.now() + LIMIT_BACKOFF_MS : 0),
     lastParticipantCount: null
   };
 
@@ -1249,6 +1252,7 @@ function startWaitlistWatch(bookingId, memberId, meta = {}) {
     const [jobId, job] = existing;
     if (!job.title && meta.title) job.title = meta.title;
     if (!job.courseStart && meta.courseStart) job.courseStart = meta.courseStart;
+    if (meta.limitReached) job.limitBlockedUntil = Date.now() + LIMIT_BACKOFF_MS;
     return { jobId, created: false };
   }
   const jobId = `${bookingId}-${Date.now()}`;
@@ -1383,7 +1387,20 @@ async function checkPollingJob(jobId, job, booking, fetchError) {
     if (!job.nextFallbackPostAt) job.nextFallbackPostAt = now + FALLBACK_POST_INTERVAL_MS;
     const fallbackDue = now >= job.nextFallbackPostAt;
 
-    if (now < job.rateLimitedUntil || !(spotFree || countDropped || fallbackDue)) {
+    if (now < (job.limitBlockedUntil || 0)) {
+      // Buchungslimit erreicht: auch bei freiem Platz nicht jede Minute erneut anfragen
+      const retryAt = new Date(job.limitBlockedUntil).toLocaleTimeString('de-DE',
+        { hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Berlin' });
+      sendJobMessage(jobId, job, {
+        type: 'attempt',
+        jobId,
+        attempt: job.attempts,
+        success: false,
+        watching: true,
+        limitReached: true,
+        message: `Buchungslimit erreicht - nächster Versuch um ${retryAt} (andere Buchung stornieren, um Platz zu schaffen)`
+      });
+    } else if (now < job.rateLimitedUntil || !(spotFree || countDropped || fallbackDue)) {
       sendJobMessage(jobId, job, {
         type: 'attempt',
         jobId,
@@ -1511,9 +1528,10 @@ async function attemptRegistration(jobId, job, memberId, reason, spotSignal) {
     } else {
       // Abgelehnt - evtl. weil HSP die Person schon angemeldet hat (z.B. von der Warteliste nachgerückt)
       const participationStatus = await fetchParticipationStatus(job.bookingId, memberId, token);
-      // HSP sagt selbst "already participating" -> nur auf der Warteliste lohnt weiteres Überwachen
+      // Nur bei bestätigter Anmeldung beenden. "already participating" meldet HSP auch für
+      // Wartelisten-Einträge - allein darauf darf die Überwachung nicht enden.
       const alreadyIn = /already participating/i.test(String(responseData.message || ''));
-      if (participationStatus === 1 || (alreadyIn && participationStatus !== 3)) {
+      if (participationStatus === 1) {
         console.log(`✅ Polling-Job ${jobId}: bereits angemeldet - Überwachung beendet`);
         sendJobMessage(jobId, job, {
           type: 'success',
@@ -1527,10 +1545,34 @@ async function attemptRegistration(jobId, job, memberId, reason, spotSignal) {
         return;
       }
       const rejection = responseData.message || response.status;
-      console.log(`❌ Polling-Job ${jobId}: ${reason} -> abgelehnt (${response.status}): ${JSON.stringify(rejection)}`);
+      if (isBookingLimitRejection(response.status, responseData.message)) {
+        const firstHit = !job.limitBlockedUntil;
+        job.limitBlockedUntil = Date.now() + LIMIT_BACKOFF_MS;
+        savePollingJobs();
+        // Nur beim ersten Mal ins Server-Log, danach alle 30 min still weiterprüfen
+        if (firstHit) {
+          console.log(`⛔ Polling-Job ${jobId}: Buchungslimit erreicht (${response.status}) - nächster Versuch in ${LIMIT_BACKOFF_MS / 60000} min`);
+        }
+        sendJobMessage(jobId, job, {
+          type: 'attempt',
+          jobId,
+          attempt: job.attempts,
+          success: false,
+          watching: true,
+          limitReached: true,
+          status: response.status,
+          message: `Buchungslimit erreicht (${rejection}) - nächster Versuch in ${LIMIT_BACKOFF_MS / 60000} min`
+        });
+        return;
+      }
       // Regelmäßige Versuche ohne Platz-Signal, die nur "schon auf der Warteliste" ergeben,
-      // nicht als Fehler ins UI-Log schreiben (kämen sonst alle paar Sekunden)
-      const quiet = !spotSignal && participationStatus === 3;
+      // nicht als Fehler loggen (kämen sonst alle 10 min).
+      // "already participating" ohne bestätigte Anmeldung = steht (vermutlich) auf der Warteliste
+      const onWaitlist = participationStatus === 3 || alreadyIn;
+      const quiet = !spotSignal && onWaitlist;
+      if (!quiet) {
+        console.log(`❌ Polling-Job ${jobId}: ${reason} -> abgelehnt (${response.status}, Teilnahme-Status ${participationStatus ?? '-'}): ${JSON.stringify(rejection)}`);
+      }
       sendJobMessage(jobId, job, {
         type: 'attempt',
         jobId,
@@ -1607,7 +1649,7 @@ function restorePollingJobs() {
   console.log(`🔄 Stelle ${savedJobs.length} Polling-Job(s) wieder her...`);
   for (const saved of savedJobs) {
     startPollingJob(saved.id, saved.bookingId, saved.intervalSeconds, saved.maxAttempts, saved.memberId,
-      { title: saved.title, courseStart: saved.courseStart });
+      { title: saved.title, courseStart: saved.courseStart, limitBlockedUntil: saved.limitBlockedUntil });
     // Restore attempt count from saved state
     const job = activePollingJobs.get(saved.id);
     if (job) {

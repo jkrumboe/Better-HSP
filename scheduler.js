@@ -33,6 +33,14 @@ const LATE_ATTEMPT_GAP_MS = 1000;
 const PREFLIGHT_MS = 10 * 60 * 1000;
 // Der Token muss ab Job-Start mindestens so lange gültig sein, sonst wird er vorher erneuert
 const TOKEN_MIN_VALIDITY_MS = WINDOW_MS + 10 * 60 * 1000;
+/**
+ * HSP lehnt ab, weil das Mitglied sein Buchungslimit für diesen Zeitraum/dieses Produkt erreicht hat.
+ * Das ändert sich erst, wenn eine andere Buchung storniert wird - schnelles Wiederholen ist sinnlos.
+ */
+export function isBookingLimitRejection(status, message) {
+  return status === 403 && /max(imum)? bookings/i.test(String(message || ''));
+}
+
 const PARTICIPATION_BOOKED = 1;
 const PARTICIPATION_CANCELLED = 2;
 const PARTICIPATION_WAITLIST = 3;
@@ -245,6 +253,7 @@ async function attemptRegistration(bookingId, memberId, token) {
       return {
         success: false,
         status: response.status,
+        limitReached: isBookingLimitRejection(response.status, responseData.message),
         message: responseData.message || 'Anmeldung fehlgeschlagen'
       };
     }
@@ -267,14 +276,32 @@ export async function fetchParticipationStatus(bookingId, memberId, token) {
     });
     if (!res.ok) return null;
     const data = await res.json();
-    // Eigene Zeile (memberId) oder Einladung durch jemand anderen (invitedMemberId, z.B. Padel).
-    // Eingeladene Teilnahmen haben teils einen anderen Status als 1/3 - alles außer storniert zählt.
-    const own = (data.data?.[0]?.participations || []).filter(p =>
-      p.status !== PARTICIPATION_CANCELLED &&
-      (Number(p.invitedMemberId) === Number(memberId) ||
-        (!p.invitedMemberId && Number(p.memberId) === Number(memberId))));
-    if (own.length === 0) return null;
-    return own.every(p => p.status === PARTICIPATION_WAITLIST) ? PARTICIPATION_WAITLIST : PARTICIPATION_BOOKED;
+    const participations = data.data?.[0]?.participations || [];
+    const me = Number(memberId);
+    // Eigene Zeilen: nur die bekannten Status zählen. Andere Werte (z.B. verlassene/abgelaufene
+    // Wartelisten-Einträge) dürfen nicht als "angemeldet" gelten, sonst endet die Überwachung.
+    const ownRows = participations.filter(p => !p.invitedMemberId && Number(p.memberId) === me);
+    // Einladungen durch jemand anderen (z.B. Padel) haben teils andere Status als 1/3 -
+    // dort zählt alles außer storniert/Warteliste als angemeldet.
+    const invitedRows = participations.filter(p => Number(p.invitedMemberId) === me &&
+      p.status !== PARTICIPATION_CANCELLED);
+
+    if (ownRows.some(p => p.status === PARTICIPATION_BOOKED)) return PARTICIPATION_BOOKED;
+    const bookedInvite = invitedRows.find(p => p.status !== PARTICIPATION_WAITLIST);
+    if (bookedInvite) {
+      if (bookedInvite.status !== PARTICIPATION_BOOKED) {
+        console.log(`ℹ️ Teilnahme an Kurs ${id} für Mitglied ${memberId} per Einladung (Status ${bookedInvite.status}) als angemeldet gewertet`);
+      }
+      return PARTICIPATION_BOOKED;
+    }
+    if (ownRows.some(p => p.status === PARTICIPATION_WAITLIST) ||
+      invitedRows.some(p => p.status === PARTICIPATION_WAITLIST)) return PARTICIPATION_WAITLIST;
+
+    const unknown = ownRows.filter(p => p.status !== PARTICIPATION_CANCELLED).map(p => p.status);
+    if (unknown.length > 0) {
+      console.log(`ℹ️ Kurs ${id}, Mitglied ${memberId}: unbekannte Teilnahme-Status [${unknown.join(', ')}] - zählen nicht als angemeldet`);
+    }
+    return null;
   } catch {
     return null;
   }
@@ -283,12 +310,13 @@ export async function fetchParticipationStatus(bookingId, memberId, token) {
 /**
  * Platz-Überwachung übernehmen lassen. Gibt true zurück, wenn sie läuft.
  */
-function handOverToWatcher(jobData) {
+function handOverToWatcher(jobData, extraMeta = {}) {
   if (!waitlistHandler) return false;
   try {
     waitlistHandler(jobData.bookingId, jobData.memberId, {
       title: jobData.courseDescription || null,
-      courseStart: jobData.courseStartTime || null
+      courseStart: jobData.courseStartTime || null,
+      ...extraMeta
     });
     return true;
   } catch (error) {
@@ -497,6 +525,8 @@ async function executeScheduledJob(jobData) {
 
     let nextAt = localOpen + ATTEMPT_OFFSETS_MS[0];
     let statusChecked = false;
+    let lastRejection = null;
+    let limitReached = false;
 
     while (true) {
       const wait = nextAt - Date.now();
@@ -530,6 +560,12 @@ async function executeScheduledJob(jobData) {
         settle(PARTICIPATION_WAITLIST);
         return;
       }
+      if (result.status) lastRejection = `${result.status}: ${result.message}`;
+      if (result.limitReached) {
+        // Buchungslimit erreicht - weitere Versuche im Fenster bringen nichts
+        limitReached = true;
+        break;
+      }
 
       if (result.unauthorized) {
         // Token wurde abgelehnt: sofort erneuern (erzwingt Refresh)
@@ -553,7 +589,13 @@ async function executeScheduledJob(jobData) {
     token = token || await getValidUserToken(memberId);
     if (settle(await fetchParticipationStatus(bookingId, memberId, token))) return;
 
-    console.log(`❌ Scheduled job ${id}: no spot after ${attempts} attempts - handing over to watcher`);
+    if (limitReached) {
+      console.log(`❌ Scheduled job ${id}: Buchungslimit erreicht nach ${attempts} Versuch(en) (${lastRejection}) - handing over to watcher`);
+      handOverAfterFailure('Buchungslimit für diesen Zeitraum erreicht (andere Buchung stornieren, um diesen Kurs zu buchen)',
+        { limitReached: true });
+      return;
+    }
+    console.log(`❌ Scheduled job ${id}: no spot after ${attempts} attempts${lastRejection ? ` (last rejection ${lastRejection})` : ''} - handing over to watcher`);
     handOverAfterFailure('Im Öffnungsfenster kein Platz bekommen');
   } catch (error) {
     console.error(`Scheduled job ${id} crashed:`, error);
@@ -564,9 +606,9 @@ async function executeScheduledJob(jobData) {
   }
 
   // Nicht aufgeben: die Platz-Überwachung meldet an, sobald bis Kursbeginn ein Platz frei wird
-  function handOverAfterFailure(reason) {
+  function handOverAfterFailure(reason, watchMeta = {}) {
     if (!runningJobs.has(id)) return; // abgebrochen
-    const watching = handOverToWatcher(jobData);
+    const watching = handOverToWatcher(jobData, watchMeta);
     finish(watching ? 'watching' : 'failed',
       watching ? `${reason} - Platz-Überwachung läuft bis Kursbeginn` : reason, {
         success: false,
