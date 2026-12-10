@@ -376,6 +376,7 @@ function buildSlotBookingPayload(session, memberId, invitedMemberEmails) {
       bookableProductId: COURT_PRODUCT_ID,
       bookableLinkedProductId: PADEL_PRODUCT_ID,
       bookingId: null,
+      bookerAssisting: true,
       invitedMemberEmails,
       invitedGuests: [],
       invitedOthers: [],

@@ -2,6 +2,7 @@
 // Automatisierte Kursanmeldung mit Token-Management und Polling
 
 import { getValidToken, getStoredMemberInfo } from './token-manager.js';
+import { buildParticipationPayload } from './participation-payload.js';
 
 const API_URL = 'https://backbone-web-api.production.munster.delcom.nl/participations';
 
@@ -36,11 +37,7 @@ async function registerCourse(memberId, bookingId) {
     return null;
   }
 
-  const payload = {
-    memberId: effectiveMemberId,
-    bookingId,
-    organizationId: null
-  };
+  const payload = buildParticipationPayload(effectiveMemberId, bookingId);
 
   console.log('\n📤 Sende Anmeldung:');
   console.log('================');

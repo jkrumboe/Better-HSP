@@ -5,6 +5,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { getValidUserToken, listRefreshableUsers } from './user-store.js';
+import { buildParticipationPayload } from './participation-payload.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SCHEDULED_JOBS_FILE = path.join(__dirname, 'data', 'scheduled-jobs.json');
@@ -212,11 +213,7 @@ async function attemptRegistration(bookingId, memberId, token) {
   }
 
   try {
-    const payload = {
-      memberId,
-      bookingId: parseInt(bookingId),
-      organizationId: null
-    };
+    const payload = buildParticipationPayload(memberId, bookingId);
 
     const response = await fetch(`${API_URL}/participations`, {
       method: 'POST',

@@ -12,6 +12,7 @@ import { fileURLToPath } from 'url';
 // Importiere die bestehenden Module
 import { getTokenInfo, loadTokens } from './token-manager.js';
 import { getMemberBookings, participationOf } from './member-bookings.js';
+import { buildParticipationPayload } from './participation-payload.js';
 import {
   initializeScheduler,
   setWaitlistHandler,
@@ -819,11 +820,7 @@ app.post('/api/register', async (req, res) => {
       return res.status(401).json({ error: 'Keine Member-ID gefunden.' });
     }
 
-    const payload = {
-      memberId: memberInfo.memberId,
-      bookingId: parseInt(bookingId),
-      organizationId: null
-    };
+    const payload = buildParticipationPayload(memberInfo.memberId, bookingId);
 
     const response = await fetch(`${API_URL}/participations`, {
       method: 'POST',
@@ -1458,11 +1455,7 @@ async function attemptRegistration(jobId, job, memberId, reason, spotSignal) {
   }
 
   try {
-    const payload = {
-      memberId,
-      bookingId: parseInt(job.bookingId),
-      organizationId: null
-    };
+    const payload = buildParticipationPayload(memberId, job.bookingId);
 
     const response = await fetch(`${API_URL}/participations`, {
       method: 'POST',
