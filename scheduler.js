@@ -6,6 +6,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { getValidUserToken, listRefreshableUsers } from './user-store.js';
 import { buildParticipationPayload } from './participation-payload.js';
+import { retryAfterMs, backoffDelay, MAX_RATE_LIMIT_HITS } from './http-backoff.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SCHEDULED_JOBS_FILE = path.join(__dirname, 'data', 'scheduled-jobs.json');
@@ -21,15 +22,19 @@ let wsConnections = new Set();
 const FALLBACK_MINUTES_AHEAD = 6 * 24 * 60;
 // Job startet so lange vor der Öffnung (Zeit für Uhrenabgleich)
 const LEAD_MS = 15 * 1000;
-// So lange nach der Öffnung wird direkt per POST versucht. Danach übernimmt die Platz-Überwachung,
-// die mit EINER öffentlichen Abfrage für alle Kurse auskommt und nur bei freiem Platz bucht -
-// das schont den HSP-Server deutlich mehr als minutenlanges Dauer-POSTen.
-const WINDOW_MS = 10 * 1000;
-// Versuche relativ zur Öffnung (Serverzeit): dicht um den Öffnungszeitpunkt (deckt eine ungenaue
-// Uhrenschätzung ab), danach 1s-Takt bis zum Fensterende. Insgesamt ~16 POSTs pro Plan.
-const ATTEMPT_OFFSETS_MS = [-100, 50, 200, 400, 700, 1000, 1500, 2000];
-const MIN_ATTEMPT_GAP_MS = 100;
-const LATE_ATTEMPT_GAP_MS = 1000;
+// Buchungsanfragen nur in diesem Fenster ab der Öffnung (Serverzeit) - danach keine POSTs mehr.
+// Ein Mensch, der zur Öffnung auf "Buchen" klickt, ist nach wenigen Sekunden auch durch.
+export const BOOKING_WINDOW_MS = 3 * 1000;
+const WINDOW_MS = BOOKING_WINDOW_MS;
+// Versuche relativ zur Öffnung (Serverzeit), nie davor - in der HSP-App ist "Buchen" bis zur Öffnung
+// deaktiviert. Höchstens 6 POSTs pro Plan, alle innerhalb von BOOKING_WINDOW_MS.
+const ATTEMPT_OFFSETS_MS = [50, 300, 700, 1200, 2000, 2700];
+// Die Uhrenschätzung kann um ±uncertainty daneben liegen: um so viel (höchstens) später starten,
+// damit der erste Versuch sicher erst nach der Öffnung ankommt
+const MAX_SAFETY_MARGIN_MS = 500;
+const MIN_ATTEMPT_GAP_MS = 150;
+const LATE_ATTEMPT_BASE_MS = 2000;
+const LATE_ATTEMPT_MAX_MS = 4000;
 // Vorab-Prüfung (Token erneuern, Login-Probleme melden) so lange vor der Öffnung
 const PREFLIGHT_MS = 10 * 60 * 1000;
 // Der Token muss ab Job-Start mindestens so lange gültig sein, sonst wird er vorher erneuert
@@ -118,7 +123,7 @@ async function resolveBookingWindow(bookingId, courseStartTime) {
  * Der Date-Header hat nur Sekundenauflösung: jede Messung grenzt den Offset auf ein
  * Intervall ein, der Schnitt mehrerer Messungen in verschiedenen Sekundenphasen ist enger.
  */
-async function measureClockOffset(samples = 6) {
+export async function measureClockOffset(samples = 6) {
   let lo = -Infinity;
   let hi = Infinity;
 
@@ -142,6 +147,13 @@ async function measureClockOffset(samples = 6) {
     return { offset: 0, uncertainty: null };
   }
   return { offset: Math.round((lo + hi) / 2), uncertainty: Math.round((hi - lo) / 2) };
+}
+
+/**
+ * Lokaler Zeitpunkt, ab dem eine Buchung sicher geöffnet ist (Serveröffnung + Schätzfehler).
+ */
+export function safeLocalOpenTime(serverOpenMs, { offset, uncertainty }) {
+  return serverOpenMs - offset + Math.min(uncertainty ?? MAX_SAFETY_MARGIN_MS, MAX_SAFETY_MARGIN_MS);
 }
 
 /**
@@ -236,7 +248,7 @@ async function attemptRegistration(bookingId, memberId, token) {
         data: responseData
       };
     } else if (response.status === 429) {
-      return { success: false, rateLimited: true, message: 'Rate-Limit erreicht' };
+      return { success: false, rateLimited: true, retryAfterMs: retryAfterMs(response.headers), message: 'Rate-Limit erreicht' };
     } else if (response.status === 401) {
       return { success: false, unauthorized: true, status: 401, message: 'Token abgelehnt - wird erneuert' };
     } else {
@@ -476,8 +488,9 @@ async function executeScheduledJob(jobData) {
 
     // Uhr mit dem HSP-Server abgleichen, damit die Versuche zur Server-Öffnungszeit ankommen
     const { offset, uncertainty } = await measureClockOffset();
-    const localOpen = new Date(bookingAvailableAt).getTime() - offset;
-    const deadline = Math.max(localOpen, Date.now()) + WINDOW_MS;
+    const localOpen = safeLocalOpenTime(new Date(bookingAvailableAt).getTime(), { offset, uncertainty });
+    // Fensterende relativ zur echten Öffnung (ohne Sicherheitsaufschlag), nie später
+    const deadline = Math.max(new Date(bookingAvailableAt).getTime() - offset, Date.now()) + WINDOW_MS;
     console.log(`⏱️ Job ${id}: Uhren-Offset ${offset}ms (±${uncertainty ?? '?'}ms)`);
 
     broadcast({
@@ -494,6 +507,8 @@ async function executeScheduledJob(jobData) {
     let statusChecked = false;
     let lastRejection = null;
     let limitReached = false;
+    let rateLimitHits = 0;
+    let lateAttempts = 0;
 
     while (true) {
       const wait = nextAt - Date.now();
@@ -543,13 +558,26 @@ async function executeScheduledJob(jobData) {
         if (settle(await fetchParticipationStatus(bookingId, memberId, token))) return;
       }
 
-      // Nächsten Versuch planen: erst die festen Offsets um die Öffnung, dann 1s-, später 3s-Takt
+      if (result.rateLimited) {
+        // HSP bremst: nicht dagegen anrennen. Beim ersten Mal Retry-After abwarten, danach aufgeben.
+        rateLimitHits++;
+        lastRejection = '429: Rate-Limit';
+        const resumeAt = Date.now() + result.retryAfterMs;
+        if (rateLimitHits >= MAX_RATE_LIMIT_HITS || resumeAt > deadline) {
+          console.warn(`⚠️ Job ${id}: Rate-Limit vom HSP-Server - breche Versuche ab`);
+          break;
+        }
+        nextAt = resumeAt;
+        continue;
+      }
+
+      // Nächsten Versuch planen: erst die festen Offsets um die Öffnung, danach wachsende Abstände
       if (attempts < ATTEMPT_OFFSETS_MS.length) {
         nextAt = localOpen + ATTEMPT_OFFSETS_MS[attempts];
       } else {
-        nextAt = Date.now() + LATE_ATTEMPT_GAP_MS;
+        nextAt = Date.now() + backoffDelay(lateAttempts++, LATE_ATTEMPT_BASE_MS, LATE_ATTEMPT_MAX_MS);
       }
-      nextAt = Math.max(nextAt, Date.now() + (result.rateLimited ? 2000 : MIN_ATTEMPT_GAP_MS));
+      nextAt = Math.max(nextAt, Date.now() + MIN_ATTEMPT_GAP_MS);
     }
 
     // Letzter Abgleich, bevor wir aufgeben
@@ -559,6 +587,11 @@ async function executeScheduledJob(jobData) {
     if (limitReached) {
       console.log(`❌ Scheduled job ${id}: Buchungslimit erreicht nach ${attempts} Versuch(en) (${lastRejection})`);
       fail('Buchungslimit für diesen Zeitraum erreicht (andere Buchung stornieren, um diesen Kurs zu buchen)');
+      return;
+    }
+    if (rateLimitHits >= MAX_RATE_LIMIT_HITS) {
+      console.log(`❌ Scheduled job ${id}: Rate-Limit nach ${attempts} Versuch(en)`);
+      fail('HSP-Server hat die Anfragen gebremst (Rate-Limit) - Versuche abgebrochen');
       return;
     }
     console.log(`❌ Scheduled job ${id}: no spot after ${attempts} attempts${lastRejection ? ` (last rejection ${lastRejection})` : ''}`);

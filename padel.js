@@ -10,6 +10,8 @@ import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { getUser, getValidUserToken } from './user-store.js';
 import { getMemberBookings, forgetMemberBookings } from './member-bookings.js';
+import { retryAfterMs, backoffDelay, MAX_RATE_LIMIT_HITS } from './http-backoff.js';
+import { measureClockOffset, safeLocalOpenTime, BOOKING_WINDOW_MS } from './scheduler.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SESSIONS_FILE = path.join(__dirname, 'data', 'padel-sessions.json');
@@ -26,10 +28,10 @@ const LOCATION = 'Padel Tennis Platz, Horstmarer Landweg, 48149 Münster';
 const GEO = '51.971202;7.601082';
 
 const POLL_INTERVAL_MS = 500;       // around the opening moment
-const SLOW_POLL_INTERVAL_MS = 1000; // once the race is decided
-const DENSE_WINDOW_MS = 3 * 1000;   // poll densely until 3s after the opening
-const POLL_LEAD_MS = 2 * 1000;      // start polling 2s before the slot opens
-const POLL_WINDOW_MS = 15 * 1000;   // give up 15s after it opened (or after the start, if already open)
+const SLOW_POLL_BASE_MS = 1000;     // once the race is decided: 1s, 2s, 4s ...
+const SLOW_POLL_MAX_MS = 4000;
+const DENSE_WINDOW_MS = 2 * 1000;   // poll densely until 2s after the opening
+const POLL_LEAD_MS = 5 * 1000;      // start 5s early to sync clocks - the first POST goes out only after the opening
 const MAX_UNCLEAR_REJECTIONS = 3;   // per booker, for HSP answers we can't classify
 const FAIRNESS_DAYS = 30;         // look-back for "who booked least recently"
 const MAX_LOG_ENTRIES = 50;
@@ -417,7 +419,7 @@ async function postParticipation(token, payload) {
         bookingId: responseData.bookingId ?? responseData.booking?.id ?? null
       };
     } else if (response.status === 429) {
-      return { success: false, rateLimited: true, message: 'Rate-Limit erreicht' };
+      return { success: false, rateLimited: true, retryAfterMs: retryAfterMs(response.headers), message: 'Rate-Limit erreicht' };
     }
     return {
       success: false,
@@ -1011,8 +1013,15 @@ async function runBooking(sessionId) {
     }
     touch(session);
 
-    const opensAt = bookingOpensAt(session.startDate).getTime();
-    const deadline = Math.max(opensAt, Date.now()) + POLL_WINDOW_MS;
+    // Never book before the slot opens (the HSP app keeps "Buchen" disabled until then):
+    // sync with the HSP server clock and wait until the opening is certainly past
+    const serverOpensAt = bookingOpensAt(session.startDate).getTime();
+    const clock = await measureClockOffset();
+    const opensAt = safeLocalOpenTime(serverOpensAt, clock);
+    const waitForOpen = opensAt - Date.now();
+    if (waitForOpen > 0) await sleep(waitForOpen);
+    // Booking POSTs only within 3s of the real opening - none after that
+    const deadline = Math.max(serverOpensAt - clock.offset, Date.now()) + BOOKING_WINDOW_MS;
     let index = 0;
     let attempts = 0;
     let lastMessage = '';
@@ -1021,6 +1030,8 @@ async function runBooking(sessionId) {
     const rejectedBookers = new Set();
     const droppedBookers = new Map(); // memberId -> 'limit' | 'auth' | 'unclear' - HSP said a definite no
     const unclearRejections = new Map(); // memberId -> count
+    let rateLimitHits = 0;
+    let slowPolls = 0;
 
     while (Date.now() < deadline) {
       // Everyone with quota was rejected - now also try the ones we thought were over quota
@@ -1096,8 +1107,20 @@ async function runBooking(sessionId) {
         }
       }
       lastMessage = result.message;
+      if (result.rateLimited) {
+        // HSP is throttling us: wait out Retry-After once, give up on the second 429
+        rateLimitHits++;
+        if (rateLimitHits >= MAX_RATE_LIMIT_HITS || Date.now() + result.retryAfterMs >= deadline) {
+          addLog(session, 'HSP-Server bremst die Anfragen (Rate-Limit) – breche ab');
+          touch(session);
+          break;
+        }
+        await sleep(result.retryAfterMs);
+        if (Date.now() >= deadline) break;
+        continue;
+      }
       const dense = Date.now() < opensAt + DENSE_WINDOW_MS;
-      await sleep(dense ? POLL_INTERVAL_MS : SLOW_POLL_INTERVAL_MS);
+      await sleep(dense ? POLL_INTERVAL_MS : backoffDelay(slowPolls++, SLOW_POLL_BASE_MS, SLOW_POLL_MAX_MS));
     }
 
     // Details (attempt count, raw HSP message) go to the log; the status line stays short

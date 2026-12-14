@@ -132,6 +132,12 @@ async function registerMultipleCourses(memberId, bookingIds) {
   for (const bookingId of bookingIds) {
     const result = await registerCourse(memberId, bookingId);
     results.push({ bookingId, ...result });
+
+    // Server bremst: restliche Kurse nicht mehr anfragen
+    if (result?.rateLimited) {
+      console.log('🛑 Rate-Limit erreicht - Batch wird abgebrochen');
+      break;
+    }
     
     // Warte zwischen Anfragen
     if (bookingIds.indexOf(bookingId) < bookingIds.length - 1) {
