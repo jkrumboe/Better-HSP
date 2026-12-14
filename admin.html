@@ -182,8 +182,6 @@
       </section>
 
       <section id="tab-jobs" hidden>
-        <h2>Platz-Überwachung (aktiv)</h2>
-        <div class="card table-wrap"><table class="stack" id="pollingTable"></table></div>
         <h2>Geplante Buchungen</h2>
         <div class="card table-wrap"><table class="stack" id="scheduledTable"></table></div>
       </section>
@@ -318,7 +316,6 @@
     const tiles = [
       [o.accounts, 'App-Accounts', `${o.admins} Admin · ${o.linkedAccounts} mit HSP verknüpft`],
       [ts.valid || 0, 'Gültige HSP-Tokens', `${ts.refreshable || 0} erneuerbar · ${(ts.expired || 0) + (ts.none || 0)} abgelaufen`],
-      [o.pollingJobs, 'Platz-Überwachungen', 'aktiv'],
       [o.scheduledPending, 'Geplante Buchungen', `${o.scheduledRunning} laufen gerade`],
       [o.padelActive, 'Padel-Sessions', 'offen / geplant'],
       [o.wsClients, 'Live-Verbindungen', 'WebSocket-Clients'],
@@ -357,7 +354,7 @@
         <td data-l="Rolle">${u.role === 'admin' ? '<span class="badge ok">Admin</span>' : '<span class="badge">Nutzer</span>'}</td>
         <td data-l="HSP-Mitglied">${u.member ? `${esc(u.member.name || '–')}<div class="sub">${esc(u.member.email || '')} · #${esc(u.member.memberId)}</div>` : '–'}</td>
         <td data-l="HSP-Token">${tokenBadge(u.token)}</td>
-        <td data-l="Jobs">${u.pollingJobs} Überw. · ${u.scheduledJobs} geplant</td>
+        <td data-l="Jobs">${u.scheduledJobs} geplant</td>
         <td data-l="Letzter Login" title="${esc(fmtDate(u.lastLoginAt))}">${ago(u.lastLoginAt)}</td>
         <td data-l="Registriert">${fmtDate(u.createdAt)}</td>
         <td class="actions">
@@ -378,16 +375,6 @@
   }
 
   function renderJobs() {
-    table($('pollingTable'), ['Buchung', 'Nutzer', 'Versuche', 'Intervall', 'Gestartet', 'Letzte Prüfung', ''],
-      snap.pollingJobs.map(j => `<tr>
-        <td class="primary" data-l="Buchung">#${esc(j.bookingId)}</td>
-        <td data-l="Nutzer">${esc(j.memberName)}</td>
-        <td data-l="Versuche">${esc(j.attempts)}${j.maxAttempts ? ' / ' + esc(j.maxAttempts) : ''}</td>
-        <td data-l="Intervall">${esc(Math.round(j.intervalSeconds / 100) / 10)} s</td>
-        <td data-l="Gestartet">${fmtDate(j.startedAt)}</td>
-        <td data-l="Letzte Prüfung">${ago(j.lastAttempt)}</td>
-        <td class="actions"><button class="btn danger" data-act="stopPolling" data-id="${esc(j.id)}">Stoppen</button></td></tr>`),
-      'Keine aktiven Überwachungen');
     const sched = [...snap.scheduledJobs].sort((a, b) => String(a.pollingStartAt).localeCompare(String(b.pollingStartAt)));
     table($('scheduledTable'), ['Kurs', 'Nutzer', 'Status', 'Kursbeginn', 'Start Buchung', ''],
       sched.map(j => `<tr>
@@ -487,7 +474,6 @@
       role: [`Rolle ändern auf "${role}"?`, () => api(`/users/${encodeURIComponent(id)}/role`, { method: 'POST', body: { role } }), 'Rolle geändert'],
       logout: [`Alle Sessions von ${email} beenden?`, () => api(`/users/${encodeURIComponent(id)}/logout-all`, { method: 'POST' }), 'Sessions beendet'],
       delete: [`Account ${email} endgültig löschen? (HSP-Tokens und Jobs bleiben bestehen)`, () => api(`/users/${encodeURIComponent(id)}`, { method: 'DELETE' }), 'Account gelöscht'],
-      stopPolling: ['Diese Platz-Überwachung stoppen?', () => api(`/polling/${encodeURIComponent(id)}`, { method: 'DELETE' }), 'Überwachung gestoppt'],
       cancelSchedule: ['Diese geplante Buchung abbrechen?', () => api(`/schedule/${encodeURIComponent(id)}`, { method: 'DELETE' }), 'Buchung abgebrochen']
     };
     const [question, run, done] = actions[act] || [];

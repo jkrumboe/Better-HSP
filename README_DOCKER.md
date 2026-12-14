@@ -77,7 +77,7 @@ Das benannte Volume **`hsp-bot-data`** (→ `/app/data`) übersteht Redeploys un
 | `.secrets.json` | Session-/Verschlüsselungs-Secrets (nur lokal, `chmod 600`) |
 | `accounts.json` | App-Accounts (E-Mail + **scrypt-Hash**) |
 | `users.json` | HSP-Mitglieder inkl. **verschlüsselter** Tokens, Kalender-Token |
-| `scheduled-jobs.json`, `polling-jobs.json` | geplante/laufende Buchungen |
+| `scheduled-jobs.json` | geplante Buchungen |
 
 ## 6. Erster Login
 

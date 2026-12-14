@@ -15,9 +15,6 @@ import { getMemberBookings, participationOf } from './member-bookings.js';
 import { buildParticipationPayload } from './participation-payload.js';
 import {
   initializeScheduler,
-  setWaitlistHandler,
-  fetchParticipationStatus,
-  isBookingLimitRejection,
   startTokenKeepAlive,
   scheduleBooking,
   cancelScheduledJob,
@@ -175,86 +172,8 @@ function resolveHspMember(req) {
     : { memberId, memberEmail: null, memberName: null };
 }
 
-// Aktive Polling-Jobs speichern
-const activePollingJobs = new Map();
-
-// WebSocket connections for polling broadcasts
-const pollingWsConnections = new Set();
-
-// Max log entries to buffer per job (for reconnecting clients)
-const MAX_JOB_LOG_ENTRIES = 50;
-
-// Polling jobs persistence file
-const POLLING_JOBS_FILE = path.join(__dirname, 'data', 'polling-jobs.json');
-
-// ============ POLLING PERSISTENCE ============
-
-function loadPollingJobs() {
-  try {
-    if (fs.existsSync(POLLING_JOBS_FILE)) {
-      return JSON.parse(fs.readFileSync(POLLING_JOBS_FILE, 'utf8'));
-    }
-  } catch (error) {
-    console.error('Error loading polling jobs:', error);
-  }
-  return [];
-}
-
-function savePollingJobs() {
-  try {
-    const dataDir = path.dirname(POLLING_JOBS_FILE);
-    if (!fs.existsSync(dataDir)) {
-      fs.mkdirSync(dataDir, { recursive: true });
-    }
-    const jobs = [];
-    activePollingJobs.forEach((job, id) => {
-      jobs.push({
-        id,
-        bookingId: job.bookingId,
-        intervalSeconds: job.intervalSeconds,
-        maxAttempts: job.maxAttempts,
-        attempts: job.attempts,
-        startedAt: job.startedAt,
-        lastAttempt: job.lastAttempt,
-        memberId: job.memberId,
-        title: job.title || null,
-        courseStart: job.courseStart || null,
-        limitBlockedUntil: job.limitBlockedUntil > Date.now() ? job.limitBlockedUntil : undefined
-      });
-    });
-    fs.writeFileSync(POLLING_JOBS_FILE, JSON.stringify(jobs, null, 2));
-  } catch (error) {
-    console.error('Error saving polling jobs:', error);
-  }
-}
-
-/**
- * Broadcast a message to all connected WebSocket clients (polling-specific)
- */
-function broadcastPolling(message, memberId = null) {
-  const messageStr = JSON.stringify(message);
-  pollingWsConnections.forEach(ws => {
-    if (ws.readyState !== 1) return; // WebSocket.OPEN
-    // Nur an den Besitzer des Jobs senden (wenn memberId bekannt)
-    if (memberId != null && ws.account?.linkedMemberId !== memberId) return;
-    ws.send(messageStr);
-  });
-}
-
-/**
- * Send a polling message: broadcast to the owning client + buffer in job log
- */
-function sendJobMessage(jobId, job, message) {
-  if (message.message) job.lastMessage = message.message;
-  // Buffer the message in the job's log
-  if (!job.log) job.log = [];
-  job.log.push({ ...message, timestamp: new Date().toISOString() });
-  if (job.log.length > MAX_JOB_LOG_ENTRIES) {
-    job.log = job.log.slice(-MAX_JOB_LOG_ENTRIES);
-  }
-  // Nur an den Besitzer des Jobs broadcasten
-  broadcastPolling(message, job.memberId);
-}
+// Alte Platz-Überwachungen (entfernt) - verbliebene Datei löschen, damit nichts mehr läuft
+const LEGACY_POLLING_JOBS_FILE = path.join(__dirname, 'data', 'polling-jobs.json');
 
 // ============ AUTH ENDPOINTS (App-Login) ============
 
@@ -460,8 +379,7 @@ app.get('/api/status', async (req, res) => {
     authenticated: !!req.account.linkedMemberId,
     account: publicAccount(req.account),
     member: member.memberId ? member : null,
-    tokenInfo,
-    activeJobs: activePollingJobs.size
+    tokenInfo
   });
 });
 
@@ -845,18 +763,10 @@ app.post('/api/register', async (req, res) => {
       // status: 1 = Angemeldet, status: 3 = Warteliste
       const isWaitlist = responseData.status === 3;
 
-      // Auf der Warteliste: frei werdende Plätze automatisch überwachen
-      let watchJobId = null;
-      if (isWaitlist) {
-        const { title, courseStart } = req.body;
-        watchJobId = startWaitlistWatch(bookingId, memberInfo.memberId, { title, courseStart }).jobId;
-      }
-
       res.json({
         success: !isWaitlist,
         isWaitlist: isWaitlist,
-        watchJobId,
-        message: isWaitlist ? 'Auf Warteliste gesetzt - Platz-Überwachung aktiv' : 'Erfolgreich angemeldet!',
+        message: isWaitlist ? 'Auf Warteliste gesetzt' : 'Erfolgreich angemeldet!',
         participationStatus: responseData.status,
         data: responseData,
         fullResponse: responseData
@@ -880,56 +790,6 @@ app.post('/api/register', async (req, res) => {
     console.error('Anmeldung Fehler:', error);
     res.status(500).json({ error: error.message });
   }
-});
-
-// Platz-Überwachung für einen Kurs starten (z.B. für einen bestehenden Wartelisten-Eintrag)
-app.post('/api/watch', async (req, res) => {
-  const { bookingId, title, courseStart } = req.body;
-  if (!bookingId) {
-    return res.status(400).json({ error: 'bookingId erforderlich' });
-  }
-  const { memberId } = resolveHspMember(req);
-  if (!memberId) {
-    return res.status(401).json({ error: 'HSP-Account nicht verknüpft. Bitte via Uni-SSO anmelden oder Token importieren.' });
-  }
-  if (!(await getValidUserToken(memberId))) {
-    return res.status(401).json({ error: 'Kein gültiger HSP-Token (bitte neu anmelden)' });
-  }
-  const result = startWaitlistWatch(bookingId, memberId, { title, courseStart });
-  res.json({ success: true, ...result });
-});
-
-// Platz-Überwachung stoppen (nur eigene)
-app.delete('/api/watch/:jobId', (req, res) => {
-  const { memberId } = resolveHspMember(req);
-  if (!memberId) {
-    return res.status(401).json({ error: 'Nicht angemeldet' });
-  }
-  const result = stopWatchJob(req.params.jobId, memberId);
-  if (result === 'forbidden') return res.status(403).json({ error: 'Nicht berechtigt für diesen Job' });
-  if (result === 'notFound') return res.status(404).json({ error: 'Job nicht gefunden' });
-  res.json({ success: true });
-});
-
-// Laufende Platz-Überwachungen abrufen (nur eigene)
-app.get('/api/jobs', (req, res) => {
-  const { memberId } = resolveHspMember(req);
-  if (!memberId) return res.json({ jobs: [] });
-  const jobs = [];
-  activePollingJobs.forEach((job, id) => {
-    if (job.memberId !== memberId) return;
-    jobs.push({
-      id,
-      bookingId: job.bookingId,
-      title: job.title,
-      courseStart: job.courseStart,
-      attempts: job.attempts,
-      startedAt: job.startedAt,
-      lastAttempt: job.lastAttempt,
-      lastMessage: job.lastMessage
-    });
-  });
-  res.json({ jobs });
 });
 
 // ============ SCHEDULING ENDPOINTS ============
@@ -1126,475 +986,7 @@ wss.on('connection', (ws, req) => {
   registerWebSocket(ws);
   registerPadelWebSocket(ws);
 
-  // Register for polling broadcasts
-  pollingWsConnections.add(ws);
-
-  // Der Kanal ist nur noch Server -> Client (Jobs werden per HTTP gestartet/gestoppt)
-  ws.on('close', () => {
-    pollingWsConnections.delete(ws);
-  });
 });
-
-// ============ PLATZ-ÜBERWACHUNG (gemeinsamer Watcher) ============
-//
-// Die HSP-API bietet keinen Push-Kanal. Die Überwachung ist nur eine Absicherung (die Nutzer bekommen
-// zusätzlich Benachrichtigungen der HSP-App) und soll den HSP-Server so wenig wie möglich belasten:
-// - EIN Watcher fragt die Plätze aller überwachten Kurse mit einem gemeinsamen öffentlichen GET ab,
-//   höchstens einmal pro Minute
-// - angemeldet wird bei einem Platz-Signal oder selten als Fallback
-// - Rate-Limit oder Serverfehler pausieren alle Jobs, wiederholte Rate-Limits verlängern die Pause
-
-// Lokaler Takt (keine Anfrage, nur Prüfung, ob etwas fällig ist)
-const WATCH_TICK_MS = 1000;
-// Platz-Abfrage (GET) für alle überwachten Kurse
-const WATCH_CHECK_INTERVAL_MS = 60 * 1000;
-// availableParticipantCount ist nicht verlässlich (bleibt teils bei 0, obwohl ein Platz frei ist),
-// daher zusätzlich selten direkt ein Anmeldeversuch (POST). Der setzt die Person auch wieder auf die
-// Warteliste, falls sie sie manuell verlassen hat.
-const FALLBACK_POST_INTERVAL_MS = 10 * 60 * 1000;
-// Bald fällige Jobs (innerhalb dieses Anteils des Intervalls) werden in dieselbe Abfrage gepackt,
-// damit sich alle Jobs auf einen gemeinsamen Takt einpendeln
-const PIGGYBACK_FRACTION = 0.5;
-// Pause nach einem abgelehnten Anmeldeversuch trotz Platz-Signal
-const POST_COOLDOWN_MS = 30 * 1000;
-// Pause nach "Buchungslimit erreicht": ändert sich erst, wenn der Nutzer eine andere Buchung storniert
-const LIMIT_BACKOFF_MS = 30 * 60 * 1000;
-// Pause bei Rate-Limit; verdoppelt sich bei wiederholtem Rate-Limit bis zum Maximum
-const WATCH_RATE_LIMIT_PAUSE_MS = 60 * 1000;
-const WATCH_RATE_LIMIT_MAX_PAUSE_MS = 15 * 60 * 1000;
-// Historischer Wert für intervalSeconds (der Takt kommt aus WATCH_CHECK_INTERVAL_MS)
-const HANDOVER_CHECK_INTERVAL_MS = WATCH_CHECK_INTERVAL_MS;
-
-let rateLimitStreak = 0;
-
-function rateLimitPauseMs() {
-  return Math.min(WATCH_RATE_LIMIT_PAUSE_MS * 2 ** Math.max(rateLimitStreak - 1, 0),
-    WATCH_RATE_LIMIT_MAX_PAUSE_MS);
-}
-
-function pauseAllJobs(untilMs) {
-  for (const job of activePollingJobs.values()) {
-    job.nextCheckAt = Math.max(job.nextCheckAt, untilMs);
-    job.rateLimitedUntil = Math.max(job.rateLimitedUntil || 0, untilMs);
-  }
-}
-
-let watcherTimer = null;
-let watcherBusy = false;
-
-function ensureWatcher() {
-  if (!watcherTimer) {
-    watcherTimer = setInterval(watchTick, WATCH_TICK_MS);
-  }
-}
-
-function stopWatcherIfIdle() {
-  if (watcherTimer && activePollingJobs.size === 0) {
-    clearInterval(watcherTimer);
-    watcherTimer = null;
-  }
-}
-
-/**
- * Start a polling job (decoupled from WebSocket — works even without connected clients)
- */
-function startPollingJob(jobId, bookingId, intervalSeconds, maxAttempts, memberId, meta = {}) {
-  const job = {
-    bookingId,
-    title: meta.title || null,
-    courseStart: meta.courseStart || null,
-    lastMessage: null,
-    intervalSeconds, // historischer Name - der Wert ist in Millisekunden
-    maxAttempts: maxAttempts || null,
-    attempts: 0,
-    startedAt: new Date().toISOString(),
-    lastAttempt: null,
-    memberId,
-    log: [],
-    nextCheckAt: 0,
-    postCooldownUntil: 0,
-    rateLimitedUntil: 0,
-    nextFallbackPostAt: 0,
-    // Direkt nach einem Limit-Fehler im Öffnungsfenster nicht sofort erneut versuchen
-    limitBlockedUntil: meta.limitBlockedUntil || (meta.limitReached ? Date.now() + LIMIT_BACKOFF_MS : 0),
-    lastParticipantCount: null
-  };
-
-  activePollingJobs.set(jobId, job);
-  savePollingJobs();
-
-  sendJobMessage(jobId, job, {
-    type: 'jobStarted',
-    jobId,
-    bookingId,
-    title: job.title,
-    courseStart: job.courseStart,
-    intervalSeconds,
-    maxAttempts: maxAttempts || 'unbegrenzt'
-  });
-
-  ensureWatcher();
-  // Erste Prüfung sofort
-  watchTick();
-}
-
-/**
- * Platz-Überwachung für einen Wartelisten-Kurs starten (ohne Duplikate pro Nutzer + Kurs).
- * @returns {{ jobId: string, created: boolean }}
- */
-function startWaitlistWatch(bookingId, memberId, meta = {}) {
-  const existing = [...activePollingJobs.entries()].find(([, j]) =>
-    String(j.bookingId) === String(bookingId) && j.memberId === memberId);
-  if (existing) {
-    const [jobId, job] = existing;
-    if (!job.title && meta.title) job.title = meta.title;
-    if (!job.courseStart && meta.courseStart) job.courseStart = meta.courseStart;
-    if (meta.limitReached) job.limitBlockedUntil = Date.now() + LIMIT_BACKOFF_MS;
-    return { jobId, created: false };
-  }
-  const jobId = `${bookingId}-${Date.now()}`;
-  startPollingJob(jobId, bookingId, HANDOVER_CHECK_INTERVAL_MS, null, memberId, meta);
-  return { jobId, created: true };
-}
-
-/**
- * Platz-Überwachung stoppen. Mit memberId nur eigene Jobs.
- * @returns {'ok' | 'notFound' | 'forbidden'}
- */
-function stopWatchJob(jobId, memberId = null) {
-  const job = activePollingJobs.get(jobId);
-  if (!job) return 'notFound';
-  if (memberId != null && job.memberId !== memberId) return 'forbidden';
-  sendJobMessage(jobId, job, { type: 'jobStopped', jobId, totalAttempts: job.attempts });
-  activePollingJobs.delete(jobId);
-  savePollingJobs();
-  return 'ok';
-}
-
-function finishPollingJob(jobId, job, success, message) {
-  if (!activePollingJobs.has(jobId)) return;
-  sendJobMessage(jobId, job, {
-    type: 'jobCompleted',
-    jobId,
-    success,
-    message,
-    totalAttempts: job.attempts
-  });
-  activePollingJobs.delete(jobId);
-  savePollingJobs();
-}
-
-/**
- * Ein Watcher-Durchlauf: alle fälligen Jobs mit einer einzigen Abfrage prüfen
- */
-async function watchTick() {
-  if (watcherBusy) return;
-  watcherBusy = true;
-
-  try {
-    const now = Date.now();
-    const entries = [...activePollingJobs.entries()];
-    if (!entries.some(([, job]) => now >= job.nextCheckAt)) return;
-
-    // Bald fällige Jobs gleich mitprüfen - spart eine eigene Abfrage kurz danach
-    const due = entries.filter(([, job]) =>
-      now >= job.nextCheckAt - WATCH_CHECK_INTERVAL_MS * PIGGYBACK_FRACTION &&
-      now >= (job.rateLimitedUntil || 0));
-    if (due.length === 0) return;
-
-    for (const [, job] of due) {
-      job.attempts++;
-      job.lastAttempt = new Date().toISOString();
-      job.nextCheckAt = now + WATCH_CHECK_INTERVAL_MS;
-    }
-    if (due.some(([, job]) => job.attempts % 10 === 0)) savePollingJobs();
-
-    const ids = [...new Set(due.map(([, job]) => parseInt(job.bookingId)).filter(Number.isFinite))];
-    let bookingsById = new Map();
-    let fetchError = null;
-
-    if (ids.length > 0) {
-      try {
-        const filter = encodeURIComponent(JSON.stringify({ id: { '$in': ids } }));
-        const response = await fetch(
-          `${API_URL}/bookings?s=${filter}&limit=${ids.length}&fields=id,startDate,availableParticipantCount,currentParticipantCount`,
-          { headers: { 'Accept': 'application/json' } }
-        );
-        if (response.status === 429) {
-          rateLimitStreak++;
-          const pause = rateLimitPauseMs();
-          fetchError = { rateLimited: true, message: `Rate-Limit bei der Platz-Abfrage, pausiere ${Math.round(pause / 1000)} s...` };
-          console.warn(`⏸️ Platz-Überwachung: Rate-Limit, alle Jobs pausieren ${Math.round(pause / 1000)} s`);
-          pauseAllJobs(Date.now() + pause);
-        } else if (!response.ok) {
-          fetchError = { message: `Platz-Abfrage fehlgeschlagen (API ${response.status})` };
-          // HSP-Server hat Probleme -> nicht zusätzlich belasten
-          if (response.status >= 500) pauseAllJobs(Date.now() + WATCH_RATE_LIMIT_PAUSE_MS);
-        } else {
-          rateLimitStreak = 0;
-          const data = await response.json();
-          bookingsById = new Map((data.data || []).map(b => [b.id, b]));
-        }
-      } catch (error) {
-        fetchError = { message: `Platz-Abfrage fehlgeschlagen: ${error.message}` };
-      }
-    }
-
-    // Nacheinander statt parallel, damit mehrere Anmeldeversuche nicht gleichzeitig eintreffen
-    for (const [jobId, job] of due) {
-      await checkPollingJob(jobId, job, bookingsById.get(parseInt(job.bookingId)), fetchError)
-        .catch(error => console.error(`Polling-Job ${jobId} Fehler:`, error));
-    }
-  } finally {
-    watcherBusy = false;
-    stopWatcherIfIdle();
-  }
-}
-
-async function checkPollingJob(jobId, job, booking, fetchError) {
-  if (!activePollingJobs.has(jobId)) return; // zwischenzeitlich gestoppt
-
-  // Startzeit für die Anzeige im Jobs-Tab nachtragen
-  if (booking?.startDate && !job.courseStart) job.courseStart = booking.startDate;
-
-  if (fetchError) {
-    sendJobMessage(jobId, job, {
-      type: 'attempt',
-      jobId,
-      attempt: job.attempts,
-      success: false,
-      rateLimited: !!fetchError.rateLimited,
-      message: fetchError.message
-    });
-  } else if (!booking) {
-    finishPollingJob(jobId, job, false, 'Kurs nicht gefunden');
-    return;
-  } else if (new Date(booking.startDate) <= new Date()) {
-    finishPollingJob(jobId, job, false, 'Kurs hat bereits begonnen');
-    return;
-  } else {
-    const now = Date.now();
-    const current = booking.currentParticipantCount;
-    const spotFree = booking.availableParticipantCount > 0;
-    // Teilnehmerzahl gesunken -> jemand hat abgesagt, auch wenn availableParticipantCount 0 bleibt
-    const countDropped = Number.isFinite(current) && Number.isFinite(job.lastParticipantCount) &&
-      current < job.lastParticipantCount;
-    if (Number.isFinite(current)) job.lastParticipantCount = current;
-    // Erster Fallback-Versuch erst nach einem vollen Intervall (direkt vorher wurde meist schon gebucht)
-    if (!job.nextFallbackPostAt) job.nextFallbackPostAt = now + FALLBACK_POST_INTERVAL_MS;
-    const fallbackDue = now >= job.nextFallbackPostAt;
-
-    if (now < (job.limitBlockedUntil || 0)) {
-      // Buchungslimit erreicht: auch bei freiem Platz nicht jede Minute erneut anfragen
-      const retryAt = new Date(job.limitBlockedUntil).toLocaleTimeString('de-DE',
-        { hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Berlin' });
-      sendJobMessage(jobId, job, {
-        type: 'attempt',
-        jobId,
-        attempt: job.attempts,
-        success: false,
-        watching: true,
-        limitReached: true,
-        message: `Buchungslimit erreicht - nächster Versuch um ${retryAt} (andere Buchung stornieren, um Platz zu schaffen)`
-      });
-    } else if (now < job.rateLimitedUntil || !(spotFree || countDropped || fallbackDue)) {
-      sendJobMessage(jobId, job, {
-        type: 'attempt',
-        jobId,
-        attempt: job.attempts,
-        success: false,
-        watching: true,
-        rateLimited: now < job.rateLimitedUntil,
-        message: now < job.rateLimitedUntil
-          ? 'Rate-Limit erreicht - warte...'
-          : `Kein Platz frei (${current ?? '?'} belegt)`
-      });
-    } else if (now < job.postCooldownUntil && !countDropped) {
-      sendJobMessage(jobId, job, {
-        type: 'attempt',
-        jobId,
-        attempt: job.attempts,
-        success: false,
-        watching: true,
-        message: `${booking.availableParticipantCount} Platz/Plätze frei - nächster Anmeldeversuch in Kürze`
-      });
-    } else {
-      const reason = spotFree
-        ? `${booking.availableParticipantCount} Platz/Plätze frei`
-        : countDropped ? 'Teilnehmerzahl gesunken' : 'Regelmäßiger Anmeldeversuch';
-      await attemptRegistration(jobId, job, job.memberId, reason, spotFree || countDropped);
-    }
-  }
-
-  // Max Attempts Check
-  if (activePollingJobs.has(jobId) && job.maxAttempts && job.attempts >= job.maxAttempts) {
-    finishPollingJob(jobId, job, false, `Max. Versuche (${job.maxAttempts}) erreicht`);
-  }
-}
-
-/**
- * Anmeldeversuch - bei gemeldetem freien Platz, gesunkener Teilnehmerzahl oder als regelmäßiger Fallback
- * @param {string} reason Anlass für die Log-Meldung
- * @param {boolean} spotSignal true, wenn die Abfrage auf einen frei gewordenen Platz hindeutet
- */
-async function attemptRegistration(jobId, job, memberId, reason, spotSignal) {
-  // Bis zum Erfolg gilt die Pause, damit ein dauerhaft abgelehnter Versuch nicht jede Sekunde feuert
-  job.postCooldownUntil = Date.now() + POST_COOLDOWN_MS;
-  job.nextFallbackPostAt = Date.now() + FALLBACK_POST_INTERVAL_MS;
-
-  const token = await getValidUserToken(memberId);
-  if (!token) {
-    sendJobMessage(jobId, job, {
-      type: 'attempt',
-      jobId,
-      attempt: job.attempts,
-      success: false,
-      message: 'Platz frei, aber Token abgelaufen (bitte neu anmelden)'
-    });
-    return;
-  }
-
-  try {
-    const payload = buildParticipationPayload(memberId, job.bookingId);
-
-    const response = await fetch(`${API_URL}/participations`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Accept': 'application/json',
-        'Authorization': `Bearer ${token}`
-      },
-      body: JSON.stringify(payload)
-    });
-
-    const responseText = await response.text();
-    let responseData;
-    try {
-      responseData = JSON.parse(responseText);
-    } catch {
-      responseData = { message: responseText };
-    }
-
-    if (response.status === 201) {
-      // Prüfe ob Warteliste oder echte Anmeldung anhand status-Feld
-      // status: 1 = Angemeldet, status: 3 = Warteliste
-      const isWaitlist = responseData.status === 3;
-
-      if (isWaitlist) {
-        // Neu auf die Warteliste gesetzt (z.B. nach manuellem Verlassen) - weiter überwachen
-        console.log(`⚠️ Polling-Job ${jobId}: ${reason} -> auf Warteliste gesetzt`);
-        sendJobMessage(jobId, job, {
-          type: 'success',
-          jobId,
-          attempt: job.attempts,
-          isWaitlist: true,
-          message: `${reason}: auf Warteliste gesetzt - Überwachung läuft weiter`,
-          participationStatus: responseData.status,
-          data: responseData
-        });
-        return;
-      }
-
-      console.log(`✅ Polling-Job ${jobId}: ${reason} -> angemeldet`);
-      sendJobMessage(jobId, job, {
-        type: 'success',
-        jobId,
-        attempt: job.attempts,
-        isWaitlist: false,
-        message: 'Erfolgreich angemeldet!',
-        participationStatus: responseData.status,
-        data: responseData
-      });
-      finishPollingJob(jobId, job, true, 'Erfolgreich angemeldet!');
-    } else if (response.status === 429) {
-      rateLimitStreak++;
-      job.postCooldownUntil = Date.now() + rateLimitPauseMs();
-      pauseAllJobs(Date.now() + rateLimitPauseMs());
-      sendJobMessage(jobId, job, {
-        type: 'attempt',
-        jobId,
-        attempt: job.attempts,
-        success: false,
-        rateLimited: true,
-        message: 'Anmeldeversuch: Rate-Limit erreicht - warte...'
-      });
-    } else {
-      // Abgelehnt - evtl. weil HSP die Person schon angemeldet hat (z.B. von der Warteliste nachgerückt)
-      const participationStatus = await fetchParticipationStatus(job.bookingId, memberId, token);
-      // Nur bei bestätigter Anmeldung beenden. "already participating" meldet HSP auch für
-      // Wartelisten-Einträge - allein darauf darf die Überwachung nicht enden.
-      const alreadyIn = /already participating/i.test(String(responseData.message || ''));
-      if (participationStatus === 1) {
-        console.log(`✅ Polling-Job ${jobId}: bereits angemeldet - Überwachung beendet`);
-        sendJobMessage(jobId, job, {
-          type: 'success',
-          jobId,
-          attempt: job.attempts,
-          isWaitlist: false,
-          message: 'Erfolgreich angemeldet!',
-          participationStatus: 1
-        });
-        finishPollingJob(jobId, job, true, 'Erfolgreich angemeldet!');
-        return;
-      }
-      const rejection = responseData.message || response.status;
-      if (isBookingLimitRejection(response.status, responseData.message)) {
-        const firstHit = !job.limitBlockedUntil;
-        job.limitBlockedUntil = Date.now() + LIMIT_BACKOFF_MS;
-        savePollingJobs();
-        // Nur beim ersten Mal ins Server-Log, danach alle 30 min still weiterprüfen
-        if (firstHit) {
-          console.log(`⛔ Polling-Job ${jobId}: Buchungslimit erreicht (${response.status}) - nächster Versuch in ${LIMIT_BACKOFF_MS / 60000} min`);
-        }
-        sendJobMessage(jobId, job, {
-          type: 'attempt',
-          jobId,
-          attempt: job.attempts,
-          success: false,
-          watching: true,
-          limitReached: true,
-          status: response.status,
-          message: `Buchungslimit erreicht (${rejection}) - nächster Versuch in ${LIMIT_BACKOFF_MS / 60000} min`
-        });
-        return;
-      }
-      // Regelmäßige Versuche ohne Platz-Signal, die nur "schon auf der Warteliste" ergeben,
-      // nicht als Fehler loggen (kämen sonst alle 10 min).
-      // "already participating" ohne bestätigte Anmeldung = steht (vermutlich) auf der Warteliste
-      const onWaitlist = participationStatus === 3 || alreadyIn;
-      const quiet = !spotSignal && onWaitlist;
-      if (!quiet) {
-        console.log(`❌ Polling-Job ${jobId}: ${reason} -> abgelehnt (${response.status}, Teilnahme-Status ${participationStatus ?? '-'}): ${JSON.stringify(rejection)}`);
-      }
-      sendJobMessage(jobId, job, {
-        type: 'attempt',
-        jobId,
-        attempt: job.attempts,
-        success: false,
-        watching: quiet,
-        status: response.status,
-        message: quiet
-          ? 'Auf Warteliste - noch kein Platz frei'
-          : `${reason}, Anmeldung abgelehnt: ${rejection}`
-      });
-    }
-  } catch (error) {
-    sendJobMessage(jobId, job, {
-      type: 'attempt',
-      jobId,
-      attempt: job.attempts,
-      success: false,
-      message: error.message
-    });
-  }
-}
-
-/**
- * Stoppt eine Platz-Überwachung ohne Besitzer-Prüfung (nur für den Admin-Bereich).
- */
-function adminStopPollingJob(jobId) {
-  return stopWatchJob(jobId) === 'ok';
-}
 
 /**
  * Bookings of any member (only for the admin area, read-only - no padel import, no cache write
@@ -1632,26 +1024,6 @@ async function adminGetMemberBookings(memberIdParam) {
   return { member: { memberId, name: user.name, email: user.email }, bookings: formatted };
 }
 
-/**
- * Restore polling jobs from disk after server restart
- */
-function restorePollingJobs() {
-  const savedJobs = loadPollingJobs();
-  if (savedJobs.length === 0) return;
-
-  console.log(`🔄 Stelle ${savedJobs.length} Polling-Job(s) wieder her...`);
-  for (const saved of savedJobs) {
-    startPollingJob(saved.id, saved.bookingId, saved.intervalSeconds, saved.maxAttempts, saved.memberId,
-      { title: saved.title, courseStart: saved.courseStart, limitBlockedUntil: saved.limitBlockedUntil });
-    // Restore attempt count from saved state
-    const job = activePollingJobs.get(saved.id);
-    if (job) {
-      job.attempts = saved.attempts || 0;
-      job.startedAt = saved.startedAt;
-    }
-  }
-}
-
 // Server starten
 server.listen(PORT, async () => {
   console.log(`\n🚀 HSP-Bot Backend Server läuft auf http://localhost:${PORT}`);
@@ -1660,35 +1032,21 @@ server.listen(PORT, async () => {
   // Einmalige Migration: eventuellen Alt-Token-Store verschlüsseln
   loadTokens();
 
-  // Geplante Buchung auf Warteliste gelandet -> Platz-Überwachung übernimmt
-  setWaitlistHandler((bookingId, memberId, meta) => startWaitlistWatch(bookingId, memberId, meta));
+  // Reste der entfernten Platz-Überwachung aufräumen
+  try { fs.rmSync(LEGACY_POLLING_JOBS_FILE, { force: true }); } catch { /* egal */ }
 
   // Initialize the scheduler and restore pending jobs
   await initializeScheduler();
 
-  // Restore polling jobs from disk
-  restorePollingJobs();
-
-  // HSP-Tokens für geplante Buchungen und Platz-Überwachungen serverseitig aktiv halten
+  // HSP-Tokens für geplante Buchungen serverseitig aktiv halten
   // (funktioniert auch, wenn niemand die App offen hat)
-  startTokenKeepAlive(() => [...activePollingJobs.values()].map(job => job.memberId));
+  startTokenKeepAlive();
 
   // Restore padel sessions and their scheduled bookings
   await initializePadel();
 
   // Admin-Bereich auf eigenem Port (nur über Tailscale erreichbar, siehe admin.js)
   startAdminServer({
-    getPollingJobs: () => [...activePollingJobs.entries()].map(([id, job]) => ({
-      id,
-      bookingId: job.bookingId,
-      memberId: job.memberId,
-      attempts: job.attempts,
-      maxAttempts: job.maxAttempts,
-      intervalSeconds: job.intervalSeconds,
-      startedAt: job.startedAt,
-      lastAttempt: job.lastAttempt
-    })),
-    stopPollingJob: adminStopPollingJob,
     getMemberBookings: adminGetMemberBookings,
     getWsClientCount: () => wss.clients.size
   });

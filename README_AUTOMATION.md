@@ -5,7 +5,6 @@ Ein automatisiertes System zur Anmeldung in Hochschulsport-Kursen mit Token-Mana
 ## ✨ Features
 
 - ✅ **Automatische Authentifizierung** - Tokens werden verwaltet und automatisch erneuert
-- ✅ **Polling-System** - Regelmäßige Anmeldungsversuche mit konfigurierbarem Intervall
 - ✅ **Batch-Verarbeitung** - Mehrere Kurse gleichzeitig anmelden
 - ✅ **Web-GUI** - Interaktive Oberfläche mit Live-Feedback
 
@@ -55,7 +54,6 @@ Dann öffne **http://localhost:3003** im Browser.
 | 🔍 **Kurssuche** | Filtere nach Level, Zeitraum und freien Plätzen |
 | 🎯 **Schnellanmeldung** | Ein Klick auf "Anmelden" für sofortige Buchung |
 | ⏰ **Geplante Buchung** | Bucht automatisch zur Öffnung des Buchungsfensters (siehe unten) |
-| 👀 **Platz-Überwachung** | Meldet an, sobald in einem vollen Kurs ein Platz frei wird |
 | 🔑 **Auth-Import** | Token direkt im Browser einfügen |
 | 📊 **Live-Feedback** | WebSocket-basierte Echtzeit-Updates |
 
@@ -74,34 +72,16 @@ Ablauf eines Plans:
 3. **Buchungsfenster (bis 10 s nach Öffnung):** Anmeldeversuche dicht um die Öffnung
    (−0,1 s bis +2 s, 8 Versuche), danach 1 Versuch pro Sekunde.
    - Angemeldet → Plan erledigt.
-   - Auf Warteliste gelandet → Übergabe an die Platz-Überwachung.
+   - Auf Warteliste gelandet → Plan endet (Status `waitlist`).
    - Abgelehnt → einmalige Prüfung, ob die Person schon angemeldet ist.
    - Rate-Limit (429) → 2 s Pause.
-4. **Kein Platz nach 10 s:** Der Plan gibt nicht auf, sondern übergibt an die
-   **Platz-Überwachung** (Status `watching`), die bis Kursbeginn weiterläuft.
+4. **Kein Platz nach 10 s:** Der Plan endet als `failed`. Es gibt bewusst **keine** Überwachung
+   frei werdender Plätze: wiederholte automatische Anfragen auf ausgebuchte Kurse sind vom
+   Hochschulsport nicht erwünscht. Frei werdende Plätze meldet die HSP-App selbst.
 
 **Last auf dem HSP-Server:** höchstens ~26 Anfragen pro Plan (8 GETs für Öffnungszeit und
 Uhrenabgleich, bis zu 3 Status-GETs, ~15 POSTs). In der Regel endet ein Plan schon nach 1–3 POSTs.
 Ein Plan kann bis 10 s nach Öffnung angelegt werden, danach direkt über die Kurskarte buchen.
-
-### 👀 Platz-Überwachung
-
-Die Überwachung ist eine **Absicherung**: Nutzer bekommen frei werdende Plätze auch über die
-Benachrichtigungen der HSP-App mit. Sie soll den HSP-Server deshalb so wenig wie möglich belasten.
-
-Ein einziger Watcher prüft die freien Plätze **aller** überwachten Kurse mit einer gemeinsamen,
-öffentlichen Abfrage, **höchstens einmal pro Minute**, egal wie viele Nutzer überwachen.
-Sofort angemeldet wird, wenn die Abfrage einen freien Platz meldet oder die Teilnehmerzahl gesunken
-ist. Weil `availableParticipantCount` nicht verlässlich ist (bleibt teils bei 0, obwohl ein Platz frei
-ist), gibt es zusätzlich **alle 10 min** einen Anmeldeversuch pro Überwachung. Er setzt die Person auch
-wieder auf die Warteliste, falls sie sie manuell verlassen hat. Anmeldeversuche laufen nacheinander,
-nie parallel. Bei Rate-Limit pausieren alle Überwachungen 60 s, bei wiederholtem Rate-Limit doppelt so
-lange (max. 15 min), bei einem Serverfehler (5xx) 60 s.
-Ist die Person inzwischen angemeldet (z.B. von der Warteliste nachgerückt), endet die Überwachung
-automatisch. Sie endet spätestens mit Kursbeginn.
-
-> **Keine Garantie:** Ist ein Kurs bei Öffnung sofort voll und wird bis Kursbeginn kein Platz frei,
-> kann auch der Bot keinen Platz bekommen.
 
 ### Auth-Daten über GUI importieren
 
@@ -136,23 +116,13 @@ node searchCourses.js --help
 node register-course-auto.js 36432
 ```
 
-### 3️⃣ Polling mit 60 Sekunden Intervall
-```bash
-node register-course-auto.js 36432 60
-```
-
-### 4️⃣ Polling mit Limit (30s, max. 20 Versuche)
-```bash
-node register-course-auto.js 36432 30 20
-```
-
 ## 📊 Verwendete Skripte
 
 | Skript | Beschreibung | Verwendung |
 |--------|---|---|
 | `server.js` | Web-GUI Server | `npm run server` oder `node server.js` |
 | `searchCourses.js` | Kurssuche mit Filtern | `node searchCourses.js [--level LEVEL] [--min-available COUNT] [--days DAYS]` |
-| `register-course-auto.js` | Produktive Anmeldung + Polling | `node register-course-auto.js [memberId] <bookingId> [intervalSeconds] [maxAttempts]` |
+| `register-course-auto.js` | Einmalige Anmeldung | `node register-course-auto.js [memberId] <bookingId>` |
 | `token-manager.js` | Token-Verwaltung & Renewal | Import nur, nicht direkt aufrufen |
 | `import-token.js` | Browser-Token Importer | `node import-token.js` |
 
@@ -182,8 +152,8 @@ node searchCourses.js
 # 2. Nur Level 3 Kurse mit freien Plätzen
 node searchCourses.js --level 3 --min-available 1
 
-# 3. BookingId aus der Ausgabe kopieren und Anmeldung starten
-node register-course-auto.js 36432 60
+# 3. BookingId aus der Ausgabe kopieren und anmelden
+node register-course-auto.js 36432
 ```
 
 ### Member ID/Booking ID setzen
@@ -196,7 +166,7 @@ node register-course-auto.js 36432 60
 node register-course-auto.js 12345
 
 # Booking ID 12345 mit expliziter memberId 999
-node register-course-auto.js 999 12345 60
+node register-course-auto.js 999 12345
 ```
 
 ### API Endpoints
@@ -222,11 +192,6 @@ https://backbone-web-api.production.munster.delcom.nl/auth/token-refresh
 ### "File not found: token-store.json"
 - Du hast noch keinen Token importiert
 - **Lösung**: `node import-token.js` ausführen
-
-### Polling stoppt nicht
-- Drücke Ctrl+C um zu beenden
-- Oder setze maxAttempts-Limit
-- Mit `> output.log` kannst du Logs speichern
 
 ## 👤 Autor
 

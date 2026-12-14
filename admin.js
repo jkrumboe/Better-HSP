@@ -264,8 +264,6 @@ function tokenStatus(accessToken, hasRefreshToken) {
 
 /**
  * @param {object} hooks  Zugriff auf In-Memory-Zustand aus server.js
- * @param {() => Array} hooks.getPollingJobs
- * @param {(jobId: string) => boolean} hooks.stopPollingJob
  * @param {(memberId: string) => Promise<object>} hooks.getMemberBookings
  * @param {() => number} hooks.getWsClientCount
  */
@@ -273,11 +271,8 @@ function buildSnapshot(hooks) {
   const accounts = listAccounts();
   const members = listUsersForAdmin();
   const membersById = new Map(members.map(m => [String(m.memberId), m]));
-  const polling = hooks.getPollingJobs();
   const scheduled = getScheduledJobs(null);
   const padel = listSessions();
-
-  const countBy = (arr, memberId) => arr.filter(j => String(j.memberId) === String(memberId)).length;
 
   const users = accounts.map(a => {
     const m = a.linkedMemberId != null ? membersById.get(String(a.linkedMemberId)) : null;
@@ -285,7 +280,6 @@ function buildSnapshot(hooks) {
       ...a,
       member: m ? { memberId: m.memberId, name: m.name, email: m.email } : null,
       token: m ? tokenStatus(m.accessToken, m.hasRefreshToken) : null,
-      pollingJobs: a.linkedMemberId != null ? countBy(polling, a.linkedMemberId) : 0,
       scheduledJobs: a.linkedMemberId != null
         ? scheduled.filter(j => String(j.memberId) === String(a.linkedMemberId) && j.status === 'pending').length
         : 0
@@ -315,7 +309,6 @@ function buildSnapshot(hooks) {
       linkedAccounts: accounts.filter(a => a.linkedMemberId != null).length,
       hspMembers: members.length,
       tokenStates,
-      pollingJobs: polling.length,
       scheduledPending: scheduled.filter(j => j.status === 'pending').length,
       scheduledRunning: scheduled.filter(j => j.status === 'running').length,
       padelActive: padel.filter(s => ['open', 'scheduled'].includes(s.status)).length,
@@ -340,7 +333,6 @@ function buildSnapshot(hooks) {
     },
     users,
     orphanMembers,
-    pollingJobs: polling.map(j => ({ ...j, memberName: memberName(j.memberId) })),
     scheduledJobs: scheduled.map(j => ({
       id: j.id,
       bookingId: j.bookingId,
@@ -508,12 +500,6 @@ export function startAdminServer(hooks) {
     } catch (error) {
       res.status(error.status && error.status < 500 ? error.status : 500).json({ error: error.message });
     }
-  });
-
-  app.delete('/admin/api/polling/:jobId', (req, res) => {
-    if (!hooks.stopPollingJob(req.params.jobId)) return res.status(404).json({ error: 'Job nicht gefunden' });
-    audit(req, `Platz-Überwachung ${req.params.jobId} gestoppt`);
-    res.json({ success: true });
   });
 
   app.delete('/admin/api/schedule/:jobId', (req, res) => {

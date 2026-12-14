@@ -121,76 +121,6 @@ async function registerCourse(memberId, bookingId) {
 }
 
 /**
- * Regelmäßige Anmeldungsversuche mit konfigurierbarem Intervall
- */
-async function registerCoursePolling(memberId, bookingId, intervalMiliSeconds = 1000, maxAttempts = null) {
-  console.log('\n🤖 Starte Polling-Anmeldung');
-  console.log('===========================');
-  console.log('Member ID:', memberId);
-  console.log('Booking ID:', bookingId);
-  console.log('Intervall:', intervalMiliSeconds / 1000, 'Sekunden');
-  if (maxAttempts) {
-    console.log('Max. Versuche:', maxAttempts);
-  } else {
-    console.log('Läuft unbegrenzt (Ctrl+C zum Stoppen)');
-  }
-  console.log('Start:', new Date().toLocaleString('de-DE'));
-  console.log('===========================\n');
-
-  rateLimitStats.startTime = Date.now();
-
-  let attempt = 0;
-  
-  return new Promise((resolve) => {
-    const pollInterval = setInterval(async () => {
-      attempt++;
-      
-      console.log(`\n[Versuch ${attempt}] ${new Date().toLocaleString('de-DE')}`);
-      
-      const result = await registerCourse(memberId, bookingId);
-      
-      // Wenn erfolgreich angemeldet, stoppe Polling
-      if (result && result.success) {
-        clearInterval(pollInterval);
-        // Zeige Statistiken nur wenn unbegrenzt (kein maxAttempts)
-        if (!maxAttempts) {
-          printRateLimitStats();
-        }
-        resolve(result);
-        return;
-      }
-
-      // Wenn Rate-Limit erreicht, warnte und fahre fort
-      if (result && result.rateLimited) {
-        console.log('⏰ Warte...');
-      }
-
-      // Wenn Max. Versuche erreicht, stoppe
-      if (maxAttempts && attempt >= maxAttempts) {
-        console.log(`\n⏹️  Max. Versuche (${maxAttempts}) erreicht. Beende Polling.`);
-        clearInterval(pollInterval);
-        // Zeige Statistiken NUR wenn unbegrenzt (kein maxAttempts)
-        if (!maxAttempts) {
-          printRateLimitStats();
-        }
-        resolve(null);
-      }
-    }, intervalMiliSeconds);
-
-    // Ermögliche manuelles Stoppen mit Ctrl+C
-    process.on('SIGINT', () => {
-      console.log('\n\n⏹️  Polling beendet durch Benutzer');
-      clearInterval(pollInterval);
-      // Zeige Statistiken NUR wenn unbegrenzt (kein maxAttempts)
-      if (!maxAttempts) {
-        printRateLimitStats();
-      }
-      process.exit(0);
-    });
-  });
-}
-
-/**
  * Batch-Anmeldung für mehrere Kurse
  */
 async function registerMultipleCourses(memberId, bookingIds) {
@@ -260,7 +190,6 @@ function printRateLimitStats() {
 export { 
   registerCourse, 
   registerMultipleCourses,
-  registerCoursePolling,
   rateLimitStats,
   printRateLimitStats
 };
@@ -270,60 +199,22 @@ const args = process.argv.slice(2);
 
 if (args.length > 0) {
   // Optionales memberId: Wenn nur ein Argument, ist es bookingId
-  let memberId = null;
-  let bookingId = null;
-  let intervalStr = null;
-  let maxAttemptsStr = null;
+  const [memberId, bookingId] = args.length === 1 ? [null, args[0]] : [args[0], args[1]];
 
-  if (args.length === 1) {
-    bookingId = args[0];
-  } else {
-    memberId = args[0];
-    bookingId = args[1];
-    intervalStr = args[2];
-    maxAttemptsStr = args[3];
-  }
-  
   if (!bookingId) {
     console.log('Fehler: bookingId erforderlich');
-    console.log('Verwendung: node register-course-auto.js [memberId] <bookingId> [intervalSeconds] [maxAttempts]');
+    console.log('Verwendung: node register-course-auto.js [memberId] <bookingId>');
     process.exit(1);
   }
 
-  const interval = intervalStr ? parseInt(intervalStr) : null;
-  const maxAttempts = maxAttemptsStr ? parseInt(maxAttemptsStr) : null;
-
-  if (interval) {
-    // Polling-Modus - Intervall ist in Millisekunden
-    registerCoursePolling(
-      memberId ? parseInt(memberId) : null, 
-      parseInt(bookingId), 
-      interval,  // Bereits in Millisekunden
-      maxAttempts
-    ).catch(console.error);
-  } else {
-    // Einzelner Versuch
-    registerCourse(memberId ? parseInt(memberId) : null, parseInt(bookingId))
-      .then(() => {
-        printRateLimitStats();
-        process.exit(0);
-      })
-      .catch(console.error);
-  }
+  registerCourse(memberId ? parseInt(memberId) : null, parseInt(bookingId))
+    .then(() => {
+      printRateLimitStats();
+      process.exit(0);
+    })
+    .catch(console.error);
 } else {
-  console.log('📝 Verwendung:');
-  console.log('==============');
-  console.log('\n1. Einzelne Anmeldung (memberId optional, wird sonst aus token-store/auth-data genommen):');
+  console.log('📝 Verwendung (memberId optional, wird sonst aus token-store/auth-data genommen):');
   console.log('   node register-course-auto.js [memberId] <bookingId>');
   console.log('   Beispiel: node register-course-auto.js 36432\n');
-  
-  console.log('2. Regelmäßige Anmeldungsversuche (Polling):');
-  console.log('   node register-course-auto.js [memberId] <bookingId> <intervalMs> [maxAttempts]');
-  console.log('   Beispiel: node register-course-auto.js 36432 1000');
-  console.log('   → Versucht alle 1000ms (1 Sekunde) zu buchen\n');
-  
-  console.log('3. Mit Limit der Versuche:');
-  console.log('   node register-course-auto.js 36432 500 20');
-  console.log('   → Versucht alle 500ms, max. 20 Versuche\n');
 }
-

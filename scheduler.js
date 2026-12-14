@@ -55,13 +55,6 @@ const productWindowCache = new Map();
 // IDs laufender Jobs (damit ein Abbruch auch während der Ausführung greift)
 const runningJobs = new Set();
 
-// Wird aufgerufen, wenn eine geplante Buchung auf der Warteliste landet oder im
-// Öffnungsfenster keinen Platz bekommt (startet die Platz-Überwachung bis Kursbeginn)
-let waitlistHandler = null;
-export function setWaitlistHandler(fn) {
-  waitlistHandler = fn;
-}
-
 async function fetchApiJson(pathAndQuery) {
   const res = await fetch(`${API_URL}${pathAndQuery}`, { headers: { 'Accept': 'application/json' } });
   if (!res.ok) throw new Error(`API Fehler: ${res.status}`);
@@ -276,7 +269,7 @@ export async function fetchParticipationStatus(bookingId, memberId, token) {
     const participations = data.data?.[0]?.participations || [];
     const me = Number(memberId);
     // Eigene Zeilen: nur die bekannten Status zählen. Andere Werte (z.B. verlassene/abgelaufene
-    // Wartelisten-Einträge) dürfen nicht als "angemeldet" gelten, sonst endet die Überwachung.
+    // Wartelisten-Einträge) dürfen nicht als "angemeldet" gelten.
     const ownRows = participations.filter(p => !p.invitedMemberId && Number(p.memberId) === me);
     // Einladungen durch jemand anderen (z.B. Padel) haben teils andere Status als 1/3 -
     // dort zählt alles außer storniert/Warteliste als angemeldet.
@@ -301,24 +294,6 @@ export async function fetchParticipationStatus(bookingId, memberId, token) {
     return null;
   } catch {
     return null;
-  }
-}
-
-/**
- * Platz-Überwachung übernehmen lassen. Gibt true zurück, wenn sie läuft.
- */
-function handOverToWatcher(jobData, extraMeta = {}) {
-  if (!waitlistHandler) return false;
-  try {
-    waitlistHandler(jobData.bookingId, jobData.memberId, {
-      title: jobData.courseDescription || null,
-      courseStart: jobData.courseStartTime || null,
-      ...extraMeta
-    });
-    return true;
-  } catch (error) {
-    console.error('Watcher handover failed:', error);
-    return false;
   }
 }
 
@@ -377,8 +352,7 @@ function keepAliveThresholdMs(lifetimeMs) {
 
 /**
  * Startet die serverseitige Token-Erneuerung.
- * getExtraMemberIds: liefert weitere Mitglieder, deren Token aktiv gehalten werden soll
- * (z.B. laufende Platz-Überwachungen aus server.js).
+ * getExtraMemberIds: liefert weitere Mitglieder, deren Token aktiv gehalten werden soll.
  */
 export function startTokenKeepAlive(getExtraMemberIds = () => []) {
   if (keepAliveTimer) return;
@@ -473,16 +447,12 @@ async function executeScheduledJob(jobData) {
       return true;
     }
     if (participationStatus === PARTICIPATION_WAITLIST) {
-      // Kurs war sofort voll: weitere Versuche bringen nichts -> an die Platz-Überwachung übergeben
+      // Kurs war sofort voll: weitere Versuche bringen nichts
       console.log(`⚠️ Scheduled job ${id} landed on the waitlist after ${attempts} attempts`);
-      const watching = handOverToWatcher(jobData);
-      finish('waitlist', watching ? 'Auf Warteliste - Platz-Überwachung aktiv' : 'Auf Warteliste', {
+      finish('waitlist', 'Auf Warteliste', {
         success: false,
         isWaitlist: true,
-        handedOver: watching,
-        message: watching
-          ? 'Auf Warteliste gesetzt - frei werdende Plätze werden überwacht'
-          : 'Auf Warteliste gesetzt'
+        message: 'Auf Warteliste gesetzt'
       });
       return true;
     }
@@ -587,33 +557,23 @@ async function executeScheduledJob(jobData) {
     if (settle(await fetchParticipationStatus(bookingId, memberId, token))) return;
 
     if (limitReached) {
-      console.log(`❌ Scheduled job ${id}: Buchungslimit erreicht nach ${attempts} Versuch(en) (${lastRejection}) - handing over to watcher`);
-      handOverAfterFailure('Buchungslimit für diesen Zeitraum erreicht (andere Buchung stornieren, um diesen Kurs zu buchen)',
-        { limitReached: true });
+      console.log(`❌ Scheduled job ${id}: Buchungslimit erreicht nach ${attempts} Versuch(en) (${lastRejection})`);
+      fail('Buchungslimit für diesen Zeitraum erreicht (andere Buchung stornieren, um diesen Kurs zu buchen)');
       return;
     }
-    console.log(`❌ Scheduled job ${id}: no spot after ${attempts} attempts${lastRejection ? ` (last rejection ${lastRejection})` : ''} - handing over to watcher`);
-    handOverAfterFailure('Im Öffnungsfenster kein Platz bekommen');
+    console.log(`❌ Scheduled job ${id}: no spot after ${attempts} attempts${lastRejection ? ` (last rejection ${lastRejection})` : ''}`);
+    fail('Im Öffnungsfenster kein Platz bekommen');
   } catch (error) {
     console.error(`Scheduled job ${id} crashed:`, error);
     broadcast({ type: 'scheduleError', jobId: id, message: error.message }, memberId);
-    handOverAfterFailure(`Fehler: ${error.message}`);
+    fail(`Fehler: ${error.message}`);
   } finally {
     runningJobs.delete(id);
   }
 
-  // Nicht aufgeben: die Platz-Überwachung meldet an, sobald bis Kursbeginn ein Platz frei wird
-  function handOverAfterFailure(reason, watchMeta = {}) {
+  function fail(reason) {
     if (!runningJobs.has(id)) return; // abgebrochen
-    const watching = handOverToWatcher(jobData, watchMeta);
-    finish(watching ? 'watching' : 'failed',
-      watching ? `${reason} - Platz-Überwachung läuft bis Kursbeginn` : reason, {
-        success: false,
-        handedOver: watching,
-        message: watching
-          ? `${reason} - frei werdende Plätze werden bis Kursbeginn überwacht`
-          : reason
-      });
+    finish('failed', reason, { success: false, message: reason });
   }
 }
 
