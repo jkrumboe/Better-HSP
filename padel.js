@@ -539,7 +539,6 @@ function adoptOwnBooking(session, booking) {
   session.hspBookingId = booking.id;
   session.invitedMemberIds = session.participants.map(p => p.memberId).filter(id => id !== bookerId && ids.includes(id));
   session.hspPlayers = hspPlayersFrom(ids, session.eligibility?.players || []);
-  delete session.failure;
   cancelRun(session.id);
 
   // Only the booker's view lists every invitee - from an invitee's view nobody can be called missing
@@ -613,35 +612,6 @@ export async function syncMemberPadelBookings(memberId) {
   } catch {
     // HSP not reachable - next time
   }
-}
-
-/**
- * Sessions that aren't marked booked, but whose slot holds a booking of their own players
- * (booked by hand in HSP): mark them booked. One public request for the whole range, then member
- * lookups only for slots that are actually taken.
- */
-async function syncOwnBookings() {
-  const now = Date.now();
-  const candidates = sessions.filter(s =>
-    ['open', 'scheduled', 'failed'].includes(s.status) && new Date(s.endDate).getTime() > now);
-  if (candidates.length === 0) return [];
-
-  const from = new Date(Math.min(...candidates.map(s => new Date(s.startDate).getTime())));
-  const to = new Date(Math.max(...candidates.map(s => new Date(s.endDate).getTime())));
-  const taken = await fetchCourtBookings(from, to);
-
-  for (const session of candidates) {
-    const start = new Date(session.startDate);
-    const end = new Date(session.endDate);
-    const booking = taken.find(b => b.linkedProductId === PADEL_PRODUCT_ID
-      && new Date(b.startDate) < end && new Date(b.endDate) > start
-      && !sessions.some(s => s.hspBookingId === b.id)); // already linked to another session
-    if (!booking) continue;
-    const own = await findOwnBooking(session, booking);
-    // Status may have changed while we were asking HSP
-    if (own && ['open', 'scheduled', 'failed'].includes(session.status)) adoptOwnBooking(session, own);
-  }
-  return taken;
 }
 
 /**
@@ -966,93 +936,8 @@ export function refreshPadelEligibilityFor(memberId) {
   }
 }
 
-// ============ AUTO RETRY (failed sessions whose slot became bookable again) ============
-
-const AUTO_RETRY_INTERVAL_MS = 60 * 60 * 1000;   // background check
-const VIEW_RECHECK_THROTTLE_MS = 5 * 60 * 1000;  // extra check when someone opens the padel tab
-const AUTO_RETRY_COOLDOWN_MS = 60 * 60 * 1000;   // nothing changed since the failure: retry at most hourly
-const AUTO_RETRY_MIN_LEAD_MS = 15 * 60 * 1000;   // don't start a run right before the slot
-const MAX_AUTO_RETRIES = 5;                      // per session, reset by a manual retry
-
-let lastFailedRecheckAt = 0;
-let failedRecheck = null;
-
-function failSession(session, reason, { slotTaken = false } = {}) {
-  session.failure = { at: new Date().toISOString(), slotTaken };
+function failSession(session, reason) {
   setStatus(session, 'failed', reason);
-}
-
-function isAutoRetryCandidate(session) {
-  return session.status === 'failed'
-    && new Date(session.startDate).getTime() > Date.now() + AUTO_RETRY_MIN_LEAD_MS
-    && session.participants.length >= MIN_PLAYERS
-    && (session.autoRetries || 0) < MAX_AUTO_RETRIES;
-}
-
-/**
- * Restarts a failed session once its slot is free and someone in it can probably book.
- * Cheap when nothing changed: one public GET per session, the player check only once the slot is free.
- */
-async function recheckFailedSession(session, taken) {
-  const start = new Date(session.startDate);
-  const end = new Date(session.endDate);
-  const blocker = taken.find(b => b.id !== session.hspBookingId && new Date(b.startDate) < end && new Date(b.endDate) > start);
-  if (blocker || !isAutoRetryCandidate(session)) return;
-
-  // The slot was free at the last failure too: don't hammer HSP with the same situation
-  const failure = session.failure || {};
-  const sinceFailure = Date.now() - new Date(failure.at || 0).getTime();
-  if (!failure.slotTaken && sinceFailure < AUTO_RETRY_COOLDOWN_MS) return;
-
-  const checked = await checkBookers(session);
-  if (!isAutoRetryCandidate(session)) return; // changed while we were checking
-
-  const eligibility = eligibilityOf(checked);
-  const { anyCanBook, players } = eligibility;
-  const changed = JSON.stringify(session.eligibility?.players) !== JSON.stringify(players);
-  session.eligibility = eligibility;
-  if (!anyCanBook) {
-    if (changed) {
-      const why = eligibility.enoughCards ? describeBookers(players) : NOT_ENOUGH_CARDS;
-      addLog(session, `Platz ist frei, aber niemand kann buchen: ${why}`);
-      touch(session);
-    }
-    return;
-  }
-
-  session.autoRetries = (session.autoRetries || 0) + 1;
-  setStatus(session, 'open', failure.slotTaken
-    ? 'Platz ist wieder frei – automatischer neuer Versuch'
-    : 'Automatischer neuer Versuch');
-  evaluateSession(session);
-}
-
-function recheckFailedSessions() {
-  if (failedRecheck) return failedRecheck;
-  lastFailedRecheckAt = Date.now();
-  failedRecheck = (async () => {
-    // One public request covers all sessions: first pick up bookings made by hand in HSP,
-    // then restart failed sessions whose slot is free again
-    let taken;
-    try {
-      taken = await syncOwnBookings();
-    } catch {
-      return; // HSP not reachable - next check
-    }
-    for (const session of sessions.filter(isAutoRetryCandidate)) {
-      await recheckFailedSession(session, taken);
-    }
-  })()
-    .catch(error => console.error('Padel failed-session recheck failed:', error))
-    .finally(() => { failedRecheck = null; });
-  return failedRecheck;
-}
-
-/**
- * Someone looks at the sessions - check failed ones again, but at most every few minutes
- */
-function recheckFailedSessionsSoon() {
-  if (Date.now() - lastFailedRecheckAt >= VIEW_RECHECK_THROTTLE_MS) recheckFailedSessions();
 }
 
 // ============ BOOKING RUN ============
@@ -1104,7 +989,7 @@ async function runBooking(sessionId) {
     if (blocker && await adoptIfOwn(session, blocker)) return;
     if (blocker) {
       addLog(session, `Slot belegt durch HSP-Buchung ${blocker.id}${blocker.description ? ` („${blocker.description}“)` : ''} – keine Buchungsversuche`);
-      failSession(session, blockerReason(blocker), { slotTaken: true });
+      failSession(session, blockerReason(blocker));
       return;
     }
 
@@ -1221,13 +1106,13 @@ async function runBooking(sessionId) {
     const everyoneDropped = rotation.every(c => droppedBookers.has(c.memberId));
     if (slotBlocker) {
       // The own-booking check already ran when slotBlocker was found
-      failSession(session, blockerReason(slotBlocker), { slotTaken: true });
+      failSession(session, blockerReason(slotBlocker));
     } else if (everyoneDropped && drops.length > 0 && drops.every(kind => DROP_REASONS[kind])) {
       failSession(session, `Niemand konnte buchen (${[...new Set(drops.map(kind => DROP_REASONS[kind]))].join(', ')})`);
     } else {
       const blocker = await findSlotBlocker(session);
       if (blocker && await adoptIfOwn(session, blocker)) return;
-      if (blocker) failSession(session, blockerReason(blocker), { slotTaken: true });
+      if (blocker) failSession(session, blockerReason(blocker));
       else if (preferred.length === 0 || !session.eligibility.enoughCards) failSession(session, shortFailReason(checked));
       else failSession(session, 'HSP hat die Buchung abgelehnt');
     }
@@ -1365,7 +1250,6 @@ export async function getDaySlots(dateStr) {
 }
 
 export function listSessions() {
-  recheckFailedSessionsSoon(); // runs in the background, changes arrive via WebSocket
   const cutoff = Date.now() - 24 * 60 * 60 * 1000;
   return sessions
     .filter(s => ACTIVE_STATUSES.includes(s.status) || new Date(s.startDate).getTime() > cutoff)
@@ -1488,7 +1372,6 @@ export function retrySession(user, sessionId) {
   if (!session.participants.some(p => p.memberId === user.memberId)) return { error: 'Du bist nicht dabei' };
   if (session.status !== 'failed') return { error: 'Nur fehlgeschlagene Sessions können erneut versucht werden' };
 
-  session.autoRetries = 0;
   setStatus(session, 'open', `Neuer Versuch gestartet von ${user.name}`);
   evaluateSession(session);
   refreshEligibility(session);
@@ -1629,8 +1512,6 @@ export async function initializePadel() {
   }
   refreshAllEligibility();
   setInterval(refreshAllEligibility, ELIGIBILITY_INTERVAL_MS);
-  recheckFailedSessions();
-  setInterval(recheckFailedSessions, AUTO_RETRY_INTERVAL_MS);
 
   const active = sessions.filter(s => ['open', 'scheduled'].includes(s.status)).length;
   console.log(`🎾 Padel: ${active} offene Session(s), Slots öffnen ${rules.daysAhead} Tage vorher um ${rules.openTime}`);

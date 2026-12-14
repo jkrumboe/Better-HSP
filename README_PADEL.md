@@ -42,21 +42,11 @@ Der Bot prüft das nicht erst beim Buchen, sondern schon beim Anlegen, Beitreten
 - Kann **niemand** in der Session buchen, erscheint auf der Karte „Niemand kann buchen“ mit Kurzgrund pro Spieler (`Token abgelaufen`, `keine Mitgliedschaft`, `Limit erreicht`). Typischer Fall: jemand ohne Mitgliedschaft ist allein in der Session und braucht einen Mitspieler, der für beide bucht.
 - Haben weniger als 2 Spieler eine Mitgliedschaft, erscheint stattdessen „Zu wenige Spieler mit Mitgliedschaft“. Der Bot versucht die Buchung trotzdem (die Prüfung ist nur eine Schätzung), meldet beim Fehlschlag aber genau diesen Grund.
 
-### Automatisch neu versuchen
-
-Fehlgeschlagene Sessions prüft der Bot **stündlich** und zusätzlich, wenn jemand den Padel-Tab öffnet (höchstens alle 5 min). Ist der Slot frei und kann laut Prüfung jemand buchen, startet er die Buchung selbst neu:
-
-- War der Slot beim Fehlschlag belegt und ist jetzt frei (z. B. storniert), geht es sofort los.
-- War er schon frei (z. B. Limit erreicht), frühestens 1 h nach dem letzten Versuch.
-- Max. 5 automatische Versuche pro Session (ein manuelles „Erneut versuchen“ setzt den Zähler zurück), nicht in den letzten 15 min vor dem Termin.
-
-Pro Prüfung kostet das nur eine öffentliche Abfrage je Session; Token/Kontingent werden erst geprüft, wenn der Slot frei ist.
-
 HSP vergleicht Datumsfilter in deutscher Ortszeit (ein `…Z`-Wert wird um den Berlin-Offset verschoben). Der Bot fragt deshalb einen großzügigen Bereich ab und prüft die Überschneidung selbst.
 
-Schlägt eine Buchung fehl, zeigt die Karte nur den Kurzgrund (z. B. „Niemand konnte buchen (Limit erreicht)“, „Platz war schon vergeben“, „HSP hat die Buchung abgelehnt“). Versuche und die genaue HSP-Antwort stehen im Verlauf. Fehlgeschlagene Sessions können per „Erneut versuchen“ neu gestartet werden.
+Schlägt eine Buchung fehl, zeigt die Karte nur den Kurzgrund (z. B. „Niemand konnte buchen (Limit erreicht)“, „Platz war schon vergeben“, „HSP hat die Buchung abgelehnt“). Versuche und die genaue HSP-Antwort stehen im Verlauf. Fehlgeschlagene Sessions können per „Erneut versuchen“ neu gestartet werden; automatisch neu versucht wird bewusst nicht.
 
-Wurde der Slot von Spielern der Session **von Hand in HSP** gebucht, erkennt der Bot das und setzt die Session auf „Gebucht“ (Status „In HSP gebucht von …“). Geprüft wird beim Buchungslauf, wenn der Slot belegt ist, und mit dem Check für fehlgeschlagene Sessions (stündlich, beim Öffnen des Padel-Tabs alle 5 min): ein öffentlicher Request für alle Court-Buchungen, danach nur für belegte Slots die eigenen Buchungen der Teilnehmer – einer nach dem anderen, bis die Buchung gefunden ist (60 s gecacht, dieselbe Abfrage nutzt auch die Limit-Prüfung).
+Wurde der Slot von Spielern der Session **von Hand in HSP** gebucht, erkennt der Bot das und setzt die Session auf „Gebucht“ (Status „In HSP gebucht von …“). Geprüft wird beim Buchungslauf, wenn der Slot belegt ist: ein öffentlicher Request für alle Court-Buchungen, danach nur für belegte Slots die eigenen Buchungen der Teilnehmer – einer nach dem anderen, bis die Buchung gefunden ist (60 s gecacht, dieselbe Abfrage nutzt auch die Limit-Prüfung).
 
 ## Kalender
 
