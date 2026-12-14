@@ -719,6 +719,24 @@ async function formatCourses(courses, userBookings = {}) {
   }));
 }
 
+/**
+ * Freie Plätze eines Kurses (öffentliche Abfrage). null = unbekannt (dann nicht blockieren).
+ */
+async function fetchAvailableSpots(bookingId) {
+  const id = parseInt(bookingId);
+  if (!Number.isFinite(id)) return null;
+  try {
+    const filter = encodeURIComponent(JSON.stringify({ id: { '$in': [id] } }));
+    const res = await fetch(`${API_URL}/bookings?s=${filter}&limit=1`, { headers: { 'Accept': 'application/json' } });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const count = data.data?.[0]?.availableParticipantCount;
+    return typeof count === 'number' ? count : null;
+  } catch {
+    return null;
+  }
+}
+
 // Einmalige Anmeldung
 app.post('/api/register', async (req, res) => {
   try {
@@ -736,6 +754,15 @@ app.post('/api/register', async (req, res) => {
     const memberInfo = resolveHspMember(req);
     if (!memberInfo.memberId) {
       return res.status(401).json({ error: 'Keine Member-ID gefunden.' });
+    }
+
+    // Volle Kurse nicht anmelden: HSP würde sonst automatisch auf die Warteliste setzen
+    const spotsLeft = await fetchAvailableSpots(bookingId);
+    if (spotsLeft !== null && spotsLeft <= 0) {
+      return res.json({
+        success: false,
+        message: 'Kurs ist voll – Warteliste nur über die HSP-App oder Website'
+      });
     }
 
     const payload = buildParticipationPayload(memberInfo.memberId, bookingId);

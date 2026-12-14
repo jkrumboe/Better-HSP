@@ -952,12 +952,6 @@
       font-weight: 600;
     }
 
-    /* Voller Kurs: Warteliste ist eine andere Aktion als Anmelden – eigene Farbe */
-    .course-card.full .course-actions .btn-primary:not(:disabled) {
-      background: #ffe9b3;
-      color: #7a4f00;
-    }
-
     /* Schon angemeldet / auf Warteliste: nichts mehr zu tun, Buttons weg */
     .course-card.booked .course-actions,
     .course-card.waiting .course-actions {
@@ -2227,7 +2221,7 @@
           <input type="number" id="bookingId" placeholder="Booking ID, z.B. 36432" inputmode="numeric" aria-label="Booking ID">
           <button class="btn btn-primary" id="registerBtn">Anmelden</button>
         </div>
-        <p class="section-hint">Ist der Kurs voll, landest du auf der Warteliste.</p>
+        <p class="section-hint">Volle Kurse werden nicht angemeldet – die Warteliste gibt es nur in der HSP-App oder auf der Website.</p>
       </details>
 
       <details class="jobs-section">
@@ -3438,9 +3432,11 @@
           statusBadge = `<span class="status-badge">${statusIcon} Geplant</span>`;
         }
 
+        // Volle Kurse: kein Warteliste-Button (Warteliste nur über die HSP-App/Website)
         let primaryLabel = 'Anmelden';
         if (isBooked) primaryLabel = 'Angemeldet';
-        else if (isWaiting || isFull) primaryLabel = 'Warteliste';
+        else if (isWaiting) primaryLabel = 'Warteliste';
+        else if (isFull) primaryLabel = 'Voll';
 
         return courseCardHtml({
           id: course.id,
@@ -3457,7 +3453,7 @@
           statusBadge,
           actions: `
             <div class="course-actions">
-              <button class="btn btn-primary" onclick="quickRegister(${course.id})" ${blocked ? 'disabled' : ''}>${primaryLabel}</button>
+              <button class="btn btn-primary" onclick="quickRegister(${course.id})" ${blocked || isFull ? 'disabled' : ''}>${primaryLabel}</button>
               <button class="btn btn-secondary" data-start="${escapeHtml(course.startDate)}" data-desc="${escapeHtml(course.description)}" onclick="openScheduleModal(${course.id}, this.dataset.start, this.dataset.desc)" ${blocked || isScheduled ? 'disabled' : ''}>${isScheduled ? 'Geplant' : 'Planen'}</button>
             </div>`
         });
@@ -3645,9 +3641,6 @@
           // No longer booked/waiting (cancelled)
           card.className = `course-card ${isFull ? 'full' : ''}`;
           buttons.forEach(btn => btn.disabled = false);
-          if (primaryBtn) {
-            primaryBtn.textContent = isFull ? 'Warteliste' : 'Anmelden';
-          }
           if (statusSlot) statusSlot.innerHTML = '';
         }
         
@@ -3656,6 +3649,16 @@
         setTimeout(() => {
           card.style.animation = '';
         }, 500);
+      }
+
+      // Anmelden-Button an die freien Plätze anpassen (volle Kurse: kein Warteliste-Button)
+      if (!isInAnyStatus) {
+        card.classList.toggle('full', isFull);
+        const primaryBtn = card.querySelector('.course-actions .btn-primary');
+        if (primaryBtn) {
+          primaryBtn.disabled = isFull;
+          primaryBtn.textContent = isFull ? 'Voll' : 'Anmelden';
+        }
       }
 
       // Planen-Button und Badge immer mit den geplanten Jobs abgleichen
